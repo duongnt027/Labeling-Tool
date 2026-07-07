@@ -9,6 +9,28 @@ const DEFAULT_BOX_CLASS = 'Object';
 // Point segment nhỏ hơn handle bbox 0.25 (10px → 7.5px trên màn hình).
 const SEGMENT_POINT_PX = 7.5;
 
+const ToolIconBbox = () => (
+  <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <rect x="4" y="6" width="16" height="12" rx="1" />
+  </svg>
+);
+const ToolIconSegment = () => (
+  <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <polygon points="12,4 20,20 4,20" />
+  </svg>
+);
+const ToolIconPan = () => (
+  <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <path d="M12 3v18M3 12h18" />
+    <path d="M12 3l-2.5 2.5M12 3l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5" />
+  </svg>
+);
+const ToolIconCaption = () => (
+  <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <path d="M7 4h10a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H11l-4 3v-3H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z" />
+  </svg>
+);
+
 // Bảng màu cố định cho từng class (mỗi class 1 màu riêng, khác nhau rõ ràng).
 // Khi bấm chọn box KHÔNG đổi màu nữa — box giữ đúng màu theo class của nó.
 const CLASS_COLORS = [
@@ -62,11 +84,13 @@ function App() {
   const [boxClassDraft, setBoxClassDraft] = useState('');
   const [message, setMessage] = useState('');
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   // Annotation tools: 'bbox' | 'segment' | 'pan'
   const [activeTool, setActiveTool] = useState('pan');
   const [segmentDraft, setSegmentDraft] = useState([]);
   const [segmentCursor, setSegmentCursor] = useState(null);
+  const [panModifier, setPanModifier] = useState(false);
   const [contextMenu, setContextMenu] = useState(null);
   const [zoom, setZoom] = useState(1);
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
@@ -809,13 +833,21 @@ function App() {
       .filter((b) => nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h)
       .sort((a, b) => a.w * a.h - b.w * b.h);
 
-  /** Mặc định chọn box nhỏ nhất tại điểm click; Alt/Shift+click xoay vòng các box chồng nhau. */
+  /** Mặc định chọn box nhỏ nhất; Alt/Shift+click xoay vòng; nếu box đang chọn nằm
+   *  trong vùng click thì giữ nguyên để kéo đúng box đó (không bị box lớn phía trên). */
   const pickBoxAtPoint = (nx, ny, boxes, { cycle = false, currentId = null } = {}) => {
     const hits = findBoxesAtPoint(nx, ny, boxes);
     if (hits.length === 0) return null;
-    if (!cycle) return hits[0];
-    const idx = hits.findIndex((b) => b.id === currentId);
-    return hits[(idx + 1) % hits.length];
+    if (cycle) {
+      const idx = hits.findIndex((b) => b.id === currentId);
+      if (idx === -1) return hits.length > 1 ? hits[1] : hits[0];
+      return hits[(idx + 1) % hits.length];
+    }
+    if (currentId != null) {
+      const selectedHit = hits.find((b) => b.id === currentId);
+      if (selectedHit) return selectedHit;
+    }
+    return hits[0];
   };
 
   const clientToNormalized = (clientX, clientY) => {
@@ -1082,13 +1114,18 @@ function App() {
     return () => window.removeEventListener('mousedown', close);
   }, [contextMenu]);
 
-  // Click ra ngoài (ngoài box đang chọn / context menu / caption bar) sẽ unfocus hết.
+  // Click ra ngoài canvas / sidebar list sẽ bỏ chọn box.
+  // Không xử lý trên .image-container: click xuyên qua box (pointer-events: none)
+  // vẫn phải do handleStageMouseDown chọn box, không được clear ngay sau đó.
   useEffect(() => {
     const handleGlobalMouseDown = (e) => {
       if (
         e.target.closest('.box-overlay') ||
         e.target.closest('.context-menu') ||
-        e.target.closest('.caption-bar')
+        e.target.closest('.caption-bar') ||
+        e.target.closest('.canvas-panel') ||
+        e.target.closest('.props-panel') ||
+        e.target.closest('.tool-panel')
       ) {
         return;
       }
@@ -1100,6 +1137,48 @@ function App() {
   }, []);
 
   // Drag and Resize handlers for Canvas boxes
+  const beginBoxDrag = (e, target, action, rect) => {
+    setSelectedBoxId(target.id);
+    setContextMenu(null);
+    if (!canEdit) return;
+    initialAnnosRef.current = annotations;
+    setDragState({
+      boxId: target.id,
+      action,
+      startX: e.clientX,
+      startY: e.clientY,
+      boxX: target.x,
+      boxY: target.y,
+      boxW: target.w,
+      boxH: target.h,
+      boxSegment: target.segment || [],
+      imgWidth: rect.width,
+      imgHeight: rect.height,
+    });
+  };
+
+  /** Chọn box tại điểm click (click xuyên qua overlay không chọn được). */
+  const selectBoxAtPoint = (e, { cycle = false } = {}) => {
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    if (!pt) return null;
+    const { x: nx, y: ny, rect } = pt;
+    const hits = findBoxesAtPoint(nx, ny, currentImage?.bboxes);
+    if (hits.length === 0) {
+      setSelectedBoxId(null);
+      setContextMenu(null);
+      e.stopPropagation();
+      return null;
+    }
+    const target = pickBoxAtPoint(nx, ny, currentImage?.bboxes, { cycle, currentId: selectedBoxId });
+    if (cycle && hits.length > 1) {
+      showToast(`Chọn box: ${target.class || target.id} (Alt/Shift+click để đổi box khác)`);
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    beginBoxDrag(e, target, 'move', rect);
+    return target;
+  };
+
   const handleBoxMouseDown = (e, box, action) => {
     e.stopPropagation();
     e.preventDefault();
@@ -1112,25 +1191,7 @@ function App() {
     if (cycle && findBoxesAtPoint(nx, ny, currentImage?.bboxes).length > 1) {
       showToast(`Chọn box: ${target.class || target.id} (Alt/Shift+click để đổi box khác)`);
     }
-    setSelectedBoxId(target.id);
-    setContextMenu(null);
-    // Vẫn cho phép CHỌN box để xem point/caption/ocr khi chỉ xem, nhưng không
-    // cho kéo di chuyển/resize (action move/resize) nếu không có quyền sửa.
-    if (!canEdit) return;
-    initialAnnosRef.current = annotations;
-    setDragState({
-      boxId: target.id,
-      action, // 'move' or 'resize'
-      startX: e.clientX,
-      startY: e.clientY,
-      boxX: target.x,
-      boxY: target.y,
-      boxW: target.w,
-      boxH: target.h,
-      boxSegment: target.segment || [],
-      imgWidth: rect.width,
-      imgHeight: rect.height,
-    });
+    beginBoxDrag(e, target, action, rect);
   };
 
   const handleBoxContextMenu = (e, box) => {
@@ -1144,18 +1205,35 @@ function App() {
     setContextMenu({ x: e.clientX, y: e.clientY, boxId: target.id });
   };
 
+  const handleStageContextMenu = (e) => {
+    if (!currentImage || isDrawTool) return;
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    if (!pt) return;
+    const target = pickBoxAtPoint(pt.x, pt.y, currentImage?.bboxes, {
+      cycle: e.altKey || e.shiftKey,
+      currentId: selectedBoxId,
+    });
+    if (!target) return;
+    e.preventDefault();
+    setSelectedBoxId(target.id);
+    setContextMenu({ x: e.clientX, y: e.clientY, boxId: target.id });
+  };
+
   // Click / Drag trên Canvas: vẽ Bbox (drag), thêm điểm Segment (click), hoặc kéo ảnh (Pan)
   const handleStageMouseDown = (e) => {
     if (!currentImage) return;
     const layoutRect = getImageLayoutRect();
     if (!layoutRect || !layoutRect.width || !layoutRect.height) return;
-    // Chế độ Pan/chọn box: box overlay bắt click. Chế độ vẽ Bbox/Segment: overlay
-    // tắt pointer-events, mọi click đi xuống lớp vẽ phía dưới (xem CSS draw-mode).
-    if (!isDrawTool && e.target.closest('.box-overlay')) return;
+    // Chế độ vẽ: box overlay tắt pointer-events. Pan: chỉ box đang chọn bắt chuột.
+    if (!isDrawTool && activeTool !== 'pan' && e.target.closest('.box-overlay')) return;
 
     if (activeTool === 'pan') {
-      e.preventDefault();
-      setPanState({ startX: e.clientX, startY: e.clientY, originX: panOffset.x, originY: panOffset.y });
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setPanState({ startX: e.clientX, startY: e.clientY, originX: panOffset.x, originY: panOffset.y });
+        return;
+      }
+      selectBoxAtPoint(e, { cycle: e.altKey || e.shiftKey });
       return;
     }
 
@@ -1192,6 +1270,9 @@ function App() {
     lastMousePosRef.current = { x: pt.x, y: pt.y };
     if (activeTool === 'segment') {
       setSegmentCursor({ x: pt.x, y: pt.y });
+    }
+    if (activeTool === 'pan') {
+      setPanModifier(e.ctrlKey || e.metaKey);
     }
   };
 
@@ -1311,6 +1392,37 @@ function App() {
     return undefined;
   }, [dragState, drawState, tempBox, annotations]);
 
+  const shellClass = `app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`;
+  const sidebarClass = `sidebar${sidebarCollapsed ? ' collapsed' : ''}`;
+
+  const renderSidebarFooter = ({ showAdmin = false } = {}) => (
+    <div className="sidebar-footer">
+      {showAdmin && user?.role === 'admin' && (
+        <button
+          type="button"
+          className="sidebar-btn sidebar-admin-btn"
+          onClick={() => setShowAdminModal(true)}
+          title="Admin Settings"
+        >
+          <span className="sidebar-btn-icon" aria-hidden="true">⚙</span>
+          {!sidebarCollapsed && <span>Admin Settings</span>}
+        </button>
+      )}
+      <button
+        type="button"
+        className="sidebar-toggle"
+        onClick={() => setSidebarCollapsed((v) => !v)}
+        title={sidebarCollapsed ? 'Mở rộng sidebar' : 'Thu gọn sidebar'}
+      >
+        <span className="sidebar-btn-icon" aria-hidden="true">{sidebarCollapsed ? '»' : '«'}</span>
+        {!sidebarCollapsed && <span>{sidebarCollapsed ? 'Mở rộng' : 'Thu gọn'}</span>}
+      </button>
+      <button type="button" className="btn-logout" onClick={handleLogout} title="Sign Out">
+        {sidebarCollapsed ? '⎋' : 'Sign Out'}
+      </button>
+    </div>
+  );
+
   if (!token) {
     return (
       <div className="login-shell">
@@ -1328,8 +1440,8 @@ function App() {
 
   if (view === 'tasks' || view === 'task-detail') {
     return (
-      <div className="app-shell">
-        <aside className="sidebar">
+      <div className={shellClass}>
+        <aside className={sidebarClass}>
           <div className="sidebar-header">
             <h2 className="sidebar-brand">Admin</h2>
           </div>
@@ -1357,10 +1469,7 @@ function App() {
             )}
           </div>
 
-          <button className="sidebar-btn" style={{ margin: '0 .7rem .5rem' }} onClick={() => setShowAdminModal(true)}>
-            Quản lý Users
-          </button>
-          <button className="btn-logout" onClick={handleLogout}>Sign Out</button>
+          {renderSidebarFooter({ showAdmin: true })}
         </aside>
 
         <main className="workspace">
@@ -1648,8 +1757,8 @@ function App() {
 
   if (view === 'dashboard') {
     return (
-      <div className="app-shell">
-        <aside className="sidebar">
+      <div className={shellClass}>
+        <aside className={sidebarClass}>
           <div className="sidebar-header">
             <h2 className="sidebar-brand">Dashboard</h2>
           </div>
@@ -1670,7 +1779,7 @@ function App() {
             )}
           </div>
 
-          <button className="btn-logout" onClick={handleLogout}>Sign Out</button>
+          {renderSidebarFooter({ showAdmin: true })}
         </aside>
 
         <main className="workspace">
@@ -1727,16 +1836,11 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={shellClass}>
       {/* Sidebar Panel */}
-      <aside className="sidebar">
+      <aside className={sidebarClass}>
         <div className="sidebar-header">
           <h2 className="sidebar-brand">Image Captioning</h2>
-          {user?.role === 'admin' && (
-            <button className="topbar-btn primary" onClick={() => setShowAdminModal(true)}>
-              Admin Settings
-            </button>
-          )}
         </div>
         <div className="sidebar-user">
           <span>{user?.username}</span>
@@ -1798,9 +1902,7 @@ function App() {
           )}
         </div>
 
-        <button className="btn-logout" onClick={handleLogout}>
-          Sign Out
-        </button>
+        {renderSidebarFooter({ showAdmin: true })}
       </aside>
 
       {/* Main Workspace */}
@@ -1887,60 +1989,19 @@ function App() {
           <div className="canvas-panel" tabIndex={0} ref={canvasRef}>
             {currentImage ? (
               <div className="canvas-stage" ref={stageRef}>
-                {/* Floating toolbar (mục 11 offer.md) */}
-                <div className="tool-panel">
-                  <button
-                    type="button"
-                    className={`tool-btn ${activeTool === 'bbox' ? 'active' : ''}`}
-                    title={canEdit ? 'Bbox (B)' : 'Chế độ chỉ xem'}
-                    disabled={!canEdit}
-                    onClick={() => { setActiveTool('bbox'); setSegmentDraft([]); }}
-                  >
-                    ▭<span>Bbox</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`tool-btn ${activeTool === 'segment' ? 'active' : ''}`}
-                    title={canEdit ? 'Segment (S), Enter để đóng' : 'Chế độ chỉ xem'}
-                    disabled={!canEdit}
-                    onClick={() => { setActiveTool('segment'); setSegmentDraft([]); }}
-                  >
-                    ⬠<span>Segment</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
-                    title="Pan / Di chuyển ảnh (H)"
-                    onClick={() => { setActiveTool('pan'); setSegmentDraft([]); }}
-                  >
-                    ✋<span>Pan</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    title={canEdit ? 'Image Caption (N)' : 'Chế độ chỉ xem'}
-                    disabled={!canEdit}
-                    onClick={handleCaption}
-                  >
-                    💬<span>Caption</span>
-                  </button>
-                  <div className="tool-zoom">
-                    <span>{Math.round(zoom * 100)}%</span>
-                  </div>
-                </div>
-
                 <div
                   ref={imageContainerRef}
                   className={`image-container${renderedImageSize ? '' : ' image-container--pending'}${isDrawTool ? ' image-container--draw-mode' : ''}`}
                   onMouseDown={handleStageMouseDown}
                   onMouseMove={handleStageMouseMove}
+                  onContextMenu={handleStageContextMenu}
                   style={{
                     cursor: drawState || activeTool === 'bbox'
                       ? 'crosshair'
                       : activeTool === 'segment'
                       ? 'copy'
                       : activeTool === 'pan'
-                      ? (panState ? 'grabbing' : 'grab')
+                      ? (panState ? 'grabbing' : (panModifier ? 'grab' : 'default'))
                       : 'default',
                     transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`,
                     ...(renderedImageSize
@@ -1975,7 +2036,11 @@ function App() {
                               }
                             : {}),
                         }}
-                        onMouseDown={(e) => handleBoxMouseDown(e, box, 'move')}
+                        onMouseDown={
+                          selectedBoxId === box.id && !isDrawTool
+                            ? (e) => handleBoxMouseDown(e, box, 'move')
+                            : undefined
+                        }
                         onContextMenu={(e) => handleBoxContextMenu(e, box)}
                       >
                         {box.class && (
@@ -2188,6 +2253,47 @@ function App() {
 
         {/* Footer Caption & Box Editor */}
         <footer className="caption-bar">
+          <div className="tool-panel">
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'bbox' ? 'active' : ''}`}
+              title={canEdit ? 'Bbox (B)' : 'Chế độ chỉ xem'}
+              disabled={!canEdit}
+              onClick={() => { setActiveTool('bbox'); setSegmentDraft([]); }}
+            >
+              <ToolIconBbox /><span>Bbox</span>
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'segment' ? 'active' : ''}`}
+              title={canEdit ? 'Segment (S), Enter để đóng' : 'Chế độ chỉ xem'}
+              disabled={!canEdit}
+              onClick={() => { setActiveTool('segment'); setSegmentDraft([]); }}
+            >
+              <ToolIconSegment /><span>Segment</span>
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
+              title="Pan (H) — Ctrl+drag để di chuyển ảnh"
+              onClick={() => { setActiveTool('pan'); setSegmentDraft([]); }}
+            >
+              <ToolIconPan /><span>Pan</span>
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title={canEdit ? 'Image Caption (N)' : 'Chế độ chỉ xem'}
+              disabled={!canEdit}
+              onClick={handleCaption}
+            >
+              <ToolIconCaption /><span>Caption</span>
+            </button>
+            <div className="tool-zoom">
+              <span>{Math.round(zoom * 100)}%</span>
+            </div>
+          </div>
+          <div className="caption-bar-fields">
           <div className="caption-group">
             <span className="caption-label">Image Caption (N)</span>
             <textarea
@@ -2254,6 +2360,7 @@ function App() {
             <button className="topbar-btn danger" onClick={deleteSelected} disabled={!currentImage}>
               Delete (X)
             </button>
+          </div>
           </div>
         </footer>
       </main>
