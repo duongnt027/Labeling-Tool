@@ -1,0 +1,83 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: image_caption
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - '5432:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d image_caption']
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/image_caption
+      DATA_ROOT: /data
+      MYDATASET_ROOT: /mydataset
+      SECRET_KEY: dev-secret
+      ALGORITHM: HS256
+      # Để trống thì entrypoint.sh tự tính worker theo CPU (tối đa 4). Muốn ép
+      # cứng số worker (scale cho nhiều người dùng hơn), set trong .env:
+      # UVICORN_WORKERS=8
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-}
+    volumes:
+      - ./data:/data
+      - ${MYDATASET_HOST_PATH:-./mydataset}:/mydataset:rw
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - '8000:8000'
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      VITE_API_BASE_URL: http://backend:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    ports:
+      - '5173:5173'
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+
+  # Public tunnel qua ngrok — nằm trong profile "ngrok" nên mặc định KHÔNG chạy
+  # nếu dùng `docker compose --profile ngrok up`. Nhưng nếu .env có
+  # COMPOSE_PROFILES=ngrok thì `docker compose up` bình thường sẽ tự chạy luôn
+  # service này (không cần thêm --profile ở dòng lệnh).
+  # Cách dùng:
+  #   1. Lấy NGROK_AUTHTOKEN tại https://dashboard.ngrok.com/get-started/your-authtoken
+  #   2. Thêm vào .env:  NGROK_AUTHTOKEN=xxxxx  và  COMPOSE_PROFILES=ngrok
+  #   3. docker compose up -d   (ngrok sẽ tự chạy cùng backend/frontend)
+  #   4. Xem URL public: curl http://localhost:4041/api/tunnels | jq -r '.tunnels[0].public_url'
+  #      hoặc mở http://localhost:4040 trên trình duyệt, hoặc chạy scripts/ngrok-url.sh
+  ngrok:
+    image: ngrok/ngrok:latest
+    restart: unless-stopped
+    environment:
+      # Lấy tại https://dashboard.ngrok.com/get-started/your-authtoken rồi điền vào .env.
+      # Dùng default rỗng (không dùng ${VAR:?...}) để không làm hỏng `docker compose up`
+      # bình thường khi chưa cấu hình ngrok — thiếu token thì chỉ riêng service này lỗi.
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+    command: ['http', 'frontend:5173', '--log=stdout']
+    ports:
+      # Map ra 4041 (không phải 4040 mặc định) để tránh đụng port nếu máy host
+      # đã có sẵn 1 tiến trình ngrok khác đang chạy trên 4040.
+      - '4041:4040'
+    depends_on:
+      - frontend
+    profiles:
+      - ngrok
+
+volumes:
+  postgres_data:
