@@ -37,6 +37,7 @@ from .schemas import (
     TokenResponse,
     UserCreate,
     UserOut,
+    UserUpdate,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -122,6 +123,25 @@ def verify_password(plain_password, hashed_password):
 
 def get_password_hash(password):
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+ROLE_RANK = {"annotator": 1, "reviewer": 2, "admin": 3}
+
+
+def role_rank(role: str) -> int:
+    return ROLE_RANK.get(role, 0)
+
+
+def validate_supervisor(db: Session, username: str, user_role: str, supervisor_username: Optional[str]) -> None:
+    if not supervisor_username:
+        return
+    if supervisor_username == username:
+        raise HTTPException(status_code=400, detail="User cannot be their own supervisor")
+    sup = db.query(User).filter(User.username == supervisor_username).first()
+    if sup is None:
+        raise HTTPException(status_code=400, detail="Supervisor not found")
+    if role_rank(sup.role) < role_rank(user_role):
+        raise HTTPException(status_code=400, detail="Supervisor must have role >= user's role")
 
 
 def extract_token(authorization: Optional[str] = Header(default=None), token: str = Query(default="")) -> str:
@@ -396,6 +416,8 @@ def migrate_box(box: dict) -> dict:
     migrated.setdefault("caption", "")
     migrated.setdefault("ocr", "")
     migrated.setdefault("segment", [])
+    if "visible" not in migrated:
+        migrated["visible"] = True
     return migrated
 
 
@@ -934,11 +956,55 @@ def create_user(payload: UserCreate, user: User = Depends(get_current_user_dep),
     exists = db.query(User).filter(User.username == payload.username).first()
     if exists:
         raise HTTPException(status_code=400, detail="User already exists")
+    validate_supervisor(db, payload.username, payload.role, payload.supervisor_username)
     record = User(username=payload.username, password_hash=get_password_hash(payload.password), role=payload.role, supervisor_username=payload.supervisor_username)
     db.add(record)
     db.commit()
     db.refresh(record)
     return UserOut.model_validate(record)
+
+
+@app.patch("/api/users/{username}", response_model=UserOut)
+def update_user(
+    username: str,
+    payload: UserUpdate,
+    user: User = Depends(get_current_user_dep),
+    db: Session = Depends(get_db),
+):
+    require_role(user, "admin")
+    record = db.query(User).filter(User.username == username).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    final_role = payload.role if payload.role is not None else record.role
+    if payload.supervisor_username is not None:
+        final_supervisor = payload.supervisor_username or None
+    else:
+        final_supervisor = record.supervisor_username
+    validate_supervisor(db, username, final_role, final_supervisor)
+    if payload.role is not None:
+        record.role = payload.role
+    if payload.supervisor_username is not None:
+        record.supervisor_username = payload.supervisor_username or None
+    if payload.password:
+        record.password_hash = get_password_hash(payload.password)
+    db.commit()
+    db.refresh(record)
+    logger.info("Update user: %s by=%s", username, user.username)
+    return UserOut.model_validate(record)
+
+
+@app.delete("/api/users/{username}")
+def delete_user(username: str, user: User = Depends(get_current_user_dep), db: Session = Depends(get_db)):
+    require_role(user, "admin")
+    if username == user.username:
+        raise HTTPException(status_code=400, detail="Cannot delete your own account")
+    record = db.query(User).filter(User.username == username).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.delete(record)
+    db.commit()
+    logger.info("Delete user: %s by=%s", username, user.username)
+    return {"ok": True}
 
 
 @app.get("/api/tasks", response_model=list[TaskOut])
@@ -1454,6 +1520,60 @@ def export_task(task_id: int, include_images: bool = True, user: User = Depends(
     bytes_io.seek(0)
     logger.info("Export task: task=%d by=%s include_images=%s", task_id, user.username, include_images)
     return StreamingResponse(bytes_io, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=task_{task_id}.zip"})
+
+
+@app.get("/api/tasks/{task_id}/export-jobs")
+def export_jobs(
+    task_id: int,
+    job_ids: str,
+    include_images: bool = True,
+    user: User = Depends(get_current_user_dep),
+    db: Session = Depends(get_db),
+):
+    """Export ZIP gộp các job được chọn (annos.json + images/), giống export task."""
+    require_role(user, "admin")
+    task_dir = Path(DATA_ROOT) / "tasks" / str(task_id)
+    if not task_dir.exists():
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    try:
+        id_list = sorted({int(x.strip()) for x in job_ids.split(",") if x.strip()})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid job_ids") from exc
+    if not id_list:
+        raise HTTPException(status_code=400, detail="No jobs selected")
+
+    jobs = db.query(Job).filter(Job.task_id == task_id, Job.id.in_(id_list)).all()
+    if len(jobs) != len(id_list):
+        raise HTTPException(status_code=400, detail="One or more jobs not found in this task")
+
+    merged: list = []
+    for job in sorted(jobs, key=lambda j: j.id):
+        merged.extend(get_job_annotations(task_id, job.id))
+
+    bytes_io = io.BytesIO()
+    with zipfile.ZipFile(bytes_io, "w", zipfile.ZIP_DEFLATED) as zf:
+        if include_images:
+            for job in sorted(jobs, key=lambda j: j.id):
+                images_dir = task_dir / "jobs" / str(job.id) / "images"
+                if images_dir.is_dir():
+                    for path in images_dir.iterdir():
+                        if path.is_file():
+                            zf.write(path, Path("images") / path.name)
+        zf.writestr("annos.json", json.dumps(merged, indent=2))
+    bytes_io.seek(0)
+    logger.info(
+        "Export jobs: task=%d jobs=%s by=%s include_images=%s",
+        task_id,
+        id_list,
+        user.username,
+        include_images,
+    )
+    return StreamingResponse(
+        bytes_io,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=task_{task_id}_jobs.zip"},
+    )
 
 
 @app.get("/api/jobs/{job_id}/export")

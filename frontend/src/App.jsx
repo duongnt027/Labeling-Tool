@@ -30,6 +30,45 @@ const ToolIconCaption = () => (
     <path d="M7 4h10a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H11l-4 3v-3H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z" />
   </svg>
 );
+const ToolIconLogout = () => (
+  <svg className="tool-icon sidebar-footer-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+  </svg>
+);
+const ToolIconAdmin = () => (
+  <svg className="tool-icon sidebar-footer-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <circle cx="12" cy="12" r="3" />
+    <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+  </svg>
+);
+const ToolIconEye = ({ off = false }) => (
+  <svg className="box-list-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    {off ? (
+      <>
+        <path d="M3 3l18 18" />
+        <path d="M10.58 10.58a2 2 0 0 0 2.84 2.84" />
+        <path d="M9.88 5.09A10.94 10.94 0 0 1 12 5c7 0 10 7 10 7a18.45 18.45 0 0 1-2.16 3.19" />
+        <path d="M6.61 6.61A18.48 18.48 0 0 0 2 12s3 7 10 7a10.94 10.94 0 0 0 2.12-.26" />
+      </>
+    ) : (
+      <>
+        <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" />
+        <circle cx="12" cy="12" r="3" />
+      </>
+    )}
+  </svg>
+);
+
+const BOX_CORNERS = ['nw', 'ne', 'sw', 'se'];
+const EMPTY_USER_FORM = { username: '', password: '', role: 'annotator', supervisor_username: '' };
+const ROLE_RANK = { annotator: 1, reviewer: 2, admin: 3 };
+
+const filterEligibleSupervisors = (users, role, subjectUsername) =>
+  users.filter(
+    (u) =>
+      u.username !== subjectUsername &&
+      (ROLE_RANK[u.role] || 0) >= (ROLE_RANK[role] || 1)
+  );
 
 // Bảng màu cố định cho từng class (mỗi class 1 màu riêng, khác nhau rõ ràng).
 // Khi bấm chọn box KHÔNG đổi màu nữa — box giữ đúng màu theo class của nó.
@@ -126,8 +165,12 @@ function App() {
   const [isImportingTask, setIsImportingTask] = useState(false);
   const [isImportingLabels, setIsImportingLabels] = useState(false);
   const [mountInfo, setMountInfo] = useState({ container_path: '/mydataset', host_path_hint: './mydataset', datasets: [] });
-  const [newUser, setNewUser] = useState({ username: '', password: '', role: 'annotator', supervisor_username: '' });
+  const [userForm, setUserForm] = useState(EMPTY_USER_FORM);
+  const [editingUsername, setEditingUsername] = useState(null);
   const [exportIncludeImages, setExportIncludeImages] = useState(true);
+  const [jobExportImages, setJobExportImages] = useState({});
+  const [selectedExportJobIds, setSelectedExportJobIds] = useState(() => new Set());
+  const [imageReady, setImageReady] = useState(false);
 
   // Drag, resize, and draw states
   const [dragState, setDragState] = useState(null);
@@ -145,6 +188,8 @@ function App() {
   const initialAnnosRef = useRef(null);
   const lastMousePosRef = useRef({ x: 0.5, y: 0.5 });
   const pendingSaveRef = useRef(null); // { timer, data } — debounce lưu text field để tránh race giữa các request
+  const adminFormRef = useRef(null);
+  const [adminListHeight, setAdminListHeight] = useState(null);
 
 
   const fetchJson = async (url, options = {}) => {
@@ -202,7 +247,7 @@ function App() {
   const currentImage = useMemo(() => annotations[currentIndex] || null, [annotations, currentIndex]);
   // Box đang chọn render cuối cùng (z-index cao hơn) để dễ thấy handle/point.
   const visibleBoxes = useMemo(() => {
-    const boxes = currentImage?.bboxes || [];
+    const boxes = (currentImage?.bboxes || []).filter((b) => b.visible !== false);
     if (!selectedBoxId) return boxes;
     const selected = boxes.find((b) => b.id === selectedBoxId);
     if (!selected) return boxes;
@@ -590,12 +635,52 @@ function App() {
 
   const roleLabel = (role) => ({ admin: 'Admin', reviewer: 'Reviewer', annotator: 'Annotator' }[role] || role);
 
-  const exportUrl = (kind, id) => {
+  const rolePillClass = (role) => {
+    if (role === 'admin') return 'role-pill role-pill--admin';
+    if (role === 'reviewer') return 'role-pill role-pill--reviewer';
+    return 'role-pill role-pill--annotator';
+  };
+
+  const toggleBoxVisibility = (boxId) => {
+    if (!currentImage || !canEdit) return;
+    const next = annotations.map((item) => {
+      if (item.id !== currentImage.id) return item;
+      return {
+        ...item,
+        bboxes: (item.bboxes || []).map((box) =>
+          box.id === boxId ? { ...box, visible: box.visible === false } : box
+        ),
+      };
+    });
+    commitChange(next, 'Box visibility toggled');
+  };
+
+  const exportUrl = (kind, id, includeImages = exportIncludeImages) => {
     const params = new URLSearchParams({
       token,
-      include_images: exportIncludeImages ? 'true' : 'false',
+      include_images: includeImages ? 'true' : 'false',
     });
     return `${API_BASE}/api/${kind}/${id}/export?${params.toString()}`;
+  };
+
+  const jobIncludesImages = (jobId) => jobExportImages[jobId] !== false;
+
+  const toggleExportJobPick = (jobId) => {
+    setSelectedExportJobIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) next.delete(jobId);
+      else next.add(jobId);
+      return next;
+    });
+  };
+
+  const exportSelectedJobsUrl = () => {
+    const params = new URLSearchParams({
+      token,
+      job_ids: [...selectedExportJobIds].join(','),
+      include_images: 'true',
+    });
+    return `${API_BASE}/api/tasks/${selectedTaskId}/export-jobs?${params.toString()}`;
   };
 
   const selectedTaskJobs = useMemo(
@@ -603,16 +688,103 @@ function App() {
     [jobs, selectedTaskId]
   );
 
-  const handleCreateUser = async (event) => {
+  useEffect(() => {
+    setSelectedExportJobIds(new Set());
+  }, [selectedTaskId]);
+
+  useEffect(() => {
+    if (!showAdminModal) {
+      setAdminListHeight(null);
+      return undefined;
+    }
+    const node = adminFormRef.current;
+    if (!node) return undefined;
+    const syncHeight = () => setAdminListHeight(node.offsetHeight);
+    syncHeight();
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showAdminModal, editingUsername, userForm.role, users.length]);
+
+  const eligibleSupervisors = useMemo(
+    () => filterEligibleSupervisors(users, userForm.role, editingUsername || userForm.username),
+    [users, userForm.role, editingUsername, userForm.username]
+  );
+
+  const handleUserFormRoleChange = (role) => {
+    setUserForm((prev) => {
+      const subject = editingUsername || prev.username;
+      const eligible = filterEligibleSupervisors(users, role, subject);
+      const supOk =
+        prev.supervisor_username &&
+        eligible.some((u) => u.username === prev.supervisor_username);
+      return { ...prev, role, supervisor_username: supOk ? prev.supervisor_username : '' };
+    });
+  };
+
+  const resetUserForm = () => {
+    setUserForm(EMPTY_USER_FORM);
+    setEditingUsername(null);
+  };
+
+  const closeAdminModal = () => {
+    setShowAdminModal(false);
+    resetUserForm();
+  };
+
+  const selectUserForEdit = (u) => {
+    const eligible = filterEligibleSupervisors(users, u.role, u.username);
+    const supervisor =
+      u.supervisor_username && eligible.some((x) => x.username === u.supervisor_username)
+        ? u.supervisor_username
+        : '';
+    setEditingUsername(u.username);
+    setUserForm({
+      username: u.username,
+      password: '',
+      role: u.role,
+      supervisor_username: supervisor,
+    });
+  };
+
+  const handleSaveUser = async (event) => {
     event.preventDefault();
     try {
-      const created = await fetchJson(`${API_BASE}/api/users?token=${token}`, {
-        method: 'POST',
-        body: JSON.stringify(newUser),
-      });
-      setNewUser({ username: '', password: '', role: 'annotator', supervisor_username: '' });
+      if (editingUsername) {
+        const body = {
+          role: userForm.role,
+          supervisor_username: userForm.supervisor_username || null,
+        };
+        if (userForm.password) body.password = userForm.password;
+        await fetchJson(
+          `${API_BASE}/api/users/${encodeURIComponent(editingUsername)}?token=${token}`,
+          { method: 'PATCH', body: JSON.stringify(body) }
+        );
+        showToast(`Đã cập nhật user ${editingUsername}`);
+      } else {
+        await fetchJson(`${API_BASE}/api/users?token=${token}`, {
+          method: 'POST',
+          body: JSON.stringify(userForm),
+        });
+        showToast(`Đã tạo user ${userForm.username}`);
+      }
+      resetUserForm();
       await refreshData();
-      showToast(`Created user ${created.username}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  const handleDeleteUser = async (username, event) => {
+    event?.stopPropagation();
+    if (!window.confirm(`Xóa user "${username}"?`)) return;
+    try {
+      await fetchJson(`${API_BASE}/api/users/${encodeURIComponent(username)}?token=${token}`, {
+        method: 'DELETE',
+      });
+      if (editingUsername === username) resetUserForm();
+      await refreshData();
+      showToast(`Đã xóa user ${username}`);
     } catch (err) {
       showToast(err.message);
     }
@@ -830,6 +1002,7 @@ function App() {
    *  nằm dưới box lớn như floor/table). */
   const findBoxesAtPoint = (nx, ny, boxes) =>
     (boxes || [])
+      .filter((b) => b.visible !== false)
       .filter((b) => nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h)
       .sort((a, b) => a.w * a.h - b.w * b.h);
 
@@ -1062,6 +1235,12 @@ function App() {
   // tiếp có tỉ lệ khung hình khác nhau, vd ảnh ngang rồi tới ảnh dọc).
   useEffect(() => {
     setNaturalImageSize({ w: 0, h: 0 });
+    setImageReady(false);
+    const img = imageRef.current;
+    if (img?.complete && img.naturalWidth > 0) {
+      setNaturalImageSize({ w: img.naturalWidth, h: img.naturalHeight });
+      setImageReady(true);
+    }
   }, [currentImage?.path]);
 
   // Cuộn danh sách box bên phải tới item đang chọn (từ canvas hoặc từ list).
@@ -1137,7 +1316,7 @@ function App() {
   }, []);
 
   // Drag and Resize handlers for Canvas boxes
-  const beginBoxDrag = (e, target, action, rect) => {
+  const beginBoxDrag = (e, target, action, rect, corner = 'se') => {
     setSelectedBoxId(target.id);
     setContextMenu(null);
     if (!canEdit) return;
@@ -1145,6 +1324,7 @@ function App() {
     setDragState({
       boxId: target.id,
       action,
+      corner,
       startX: e.clientX,
       startY: e.clientY,
       boxX: target.x,
@@ -1179,7 +1359,7 @@ function App() {
     return target;
   };
 
-  const handleBoxMouseDown = (e, box, action) => {
+  const handleBoxMouseDown = (e, box, action, corner = 'se') => {
     e.stopPropagation();
     e.preventDefault();
     const pt = clientToNormalized(e.clientX, e.clientY);
@@ -1191,7 +1371,7 @@ function App() {
     if (cycle && findBoxesAtPoint(nx, ny, currentImage?.bboxes).length > 1) {
       showToast(`Chọn box: ${target.class || target.id} (Alt/Shift+click để đổi box khác)`);
     }
-    beginBoxDrag(e, target, action, rect);
+    beginBoxDrag(e, target, action, rect, corner);
   };
 
   const handleBoxContextMenu = (e, box) => {
@@ -1317,9 +1497,33 @@ function App() {
                   : b.segment;
                 return { ...b, x, y, segment };
               } else if (dragState.action === 'resize') {
-                const w = Math.max(0.01, Math.min(1 - dragState.boxX, dragState.boxW + dx));
-                const h = Math.max(0.01, Math.min(1 - dragState.boxY, dragState.boxH + dy));
-                return { ...b, w, h };
+                const corner = dragState.corner || 'se';
+                let x = dragState.boxX;
+                let y = dragState.boxY;
+                let w = dragState.boxW;
+                let h = dragState.boxH;
+                if (corner === 'se') {
+                  w = Math.max(0.01, Math.min(1 - x, dragState.boxW + dx));
+                  h = Math.max(0.01, Math.min(1 - y, dragState.boxH + dy));
+                } else if (corner === 'sw') {
+                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - 0.01, dragState.boxX + dx));
+                  w = dragState.boxX + dragState.boxW - newX;
+                  x = newX;
+                  h = Math.max(0.01, Math.min(1 - y, dragState.boxH + dy));
+                } else if (corner === 'ne') {
+                  w = Math.max(0.01, Math.min(1 - x, dragState.boxW + dx));
+                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - 0.01, dragState.boxY + dy));
+                  h = dragState.boxY + dragState.boxH - newY;
+                  y = newY;
+                } else if (corner === 'nw') {
+                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - 0.01, dragState.boxX + dx));
+                  w = dragState.boxX + dragState.boxW - newX;
+                  x = newX;
+                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - 0.01, dragState.boxY + dy));
+                  h = dragState.boxY + dragState.boxH - newY;
+                  y = newY;
+                }
+                return { ...b, x, y, w, h };
               }
               return b;
             }),
@@ -1395,6 +1599,21 @@ function App() {
   const shellClass = `app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`;
   const sidebarClass = `sidebar${sidebarCollapsed ? ' collapsed' : ''}`;
 
+  const renderSidebarHeader = (brandTitle) => (
+    <div className="sidebar-header">
+      {!sidebarCollapsed && <h2 className="sidebar-brand">{brandTitle}</h2>}
+      <button
+        type="button"
+        className="sidebar-collapse-toggle"
+        onClick={() => setSidebarCollapsed((v) => !v)}
+        title={sidebarCollapsed ? 'Mở rộng sidebar' : 'Thu gọn sidebar'}
+        aria-label={sidebarCollapsed ? 'Mở rộng sidebar' : 'Thu gọn sidebar'}
+      >
+        <span aria-hidden="true">{sidebarCollapsed ? '»' : '«'}</span>
+      </button>
+    </div>
+  );
+
   const renderSidebarFooter = ({ showAdmin = false } = {}) => (
     <div className="sidebar-footer">
       {showAdmin && user?.role === 'admin' && (
@@ -1404,23 +1623,107 @@ function App() {
           onClick={() => setShowAdminModal(true)}
           title="Admin Settings"
         >
-          <span className="sidebar-btn-icon" aria-hidden="true">⚙</span>
-          {!sidebarCollapsed && <span>Admin Settings</span>}
+          <ToolIconAdmin />
+          {!sidebarCollapsed && <span className="sidebar-btn-label">Admin Settings</span>}
         </button>
       )}
-      <button
-        type="button"
-        className="sidebar-toggle"
-        onClick={() => setSidebarCollapsed((v) => !v)}
-        title={sidebarCollapsed ? 'Mở rộng sidebar' : 'Thu gọn sidebar'}
-      >
-        <span className="sidebar-btn-icon" aria-hidden="true">{sidebarCollapsed ? '»' : '«'}</span>
-        {!sidebarCollapsed && <span>{sidebarCollapsed ? 'Mở rộng' : 'Thu gọn'}</span>}
-      </button>
       <button type="button" className="btn-logout" onClick={handleLogout} title="Sign Out">
-        {sidebarCollapsed ? '⎋' : 'Sign Out'}
+        <ToolIconLogout />
+        {!sidebarCollapsed && <span className="sidebar-btn-label">Sign Out</span>}
       </button>
     </div>
+  );
+
+  const renderAdminModal = () => (
+    showAdminModal ? (
+      <div className="admin-overlay" onClick={closeAdminModal}>
+        <div className="admin-modal admin-modal--users" onClick={(e) => e.stopPropagation()}>
+          <div className="admin-modal-header">
+            <h2>Quản lý Users</h2>
+            <button type="button" className="admin-close" onClick={closeAdminModal}>×</button>
+          </div>
+          <div className="admin-body admin-users-split">
+            <form ref={adminFormRef} onSubmit={handleSaveUser} className="admin-card admin-users-form">
+              <h4>{editingUsername ? `Sửa user: ${editingUsername}` : 'Tạo user mới'}</h4>
+              <input
+                value={userForm.username}
+                onChange={(e) => setUserForm({ ...userForm, username: e.target.value })}
+                placeholder="Username"
+                required
+                disabled={!!editingUsername}
+              />
+              <input
+                type="password"
+                value={userForm.password}
+                onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+                placeholder={editingUsername ? 'Mật khẩu mới (để trống nếu không đổi)' : 'Password'}
+                required={!editingUsername}
+              />
+              <select value={userForm.role} onChange={(e) => handleUserFormRoleChange(e.target.value)}>
+                <option value="annotator">Annotator</option>
+                <option value="reviewer">Reviewer</option>
+                <option value="admin">Admin</option>
+              </select>
+              <select
+                value={userForm.supervisor_username}
+                onChange={(e) => setUserForm({ ...userForm, supervisor_username: e.target.value })}
+              >
+                <option value="">— Không có supervisor —</option>
+                {eligibleSupervisors.map((u) => (
+                  <option key={u.username} value={u.username}>
+                    {u.username} ({roleLabel(u.role)})
+                  </option>
+                ))}
+              </select>
+              <div className="admin-form-actions">
+                {editingUsername && (
+                  <button type="button" className="topbar-btn" onClick={resetUserForm}>
+                    Tạo mới
+                  </button>
+                )}
+                <button type="submit">{editingUsername ? 'Lưu thay đổi' : 'Tạo user'}</button>
+              </div>
+            </form>
+
+            <div
+              className="admin-users-list-panel"
+              style={adminListHeight ? { height: `${adminListHeight}px` } : undefined}
+            >
+              <h4 className="admin-users-list-title">Danh sách ({users.length})</h4>
+              <div className="admin-users-list">
+                {users.length === 0 && (
+                  <div className="admin-users-empty">Chưa có user nào</div>
+                )}
+                {users.map((u) => (
+                  <div
+                    key={u.username}
+                    className={`admin-user-row${editingUsername === u.username ? ' active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="admin-user-row-main"
+                      onClick={() => selectUserForEdit(u)}
+                    >
+                      <span className="admin-user-name">{u.username}</span>
+                      <span className={rolePillClass(u.role)}>{roleLabel(u.role)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="admin-user-delete topbar-btn danger"
+                      disabled={u.username === user?.username}
+                      title={u.username === user?.username ? 'Không thể xóa chính mình' : 'Xóa user'}
+                      onClick={(e) => handleDeleteUser(u.username, e)}
+                    >
+                      Xóa
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    ) : null
   );
 
   if (!token) {
@@ -1442,9 +1745,7 @@ function App() {
     return (
       <div className={shellClass}>
         <aside className={sidebarClass}>
-          <div className="sidebar-header">
-            <h2 className="sidebar-brand">Admin</h2>
-          </div>
+          {renderSidebarHeader('Admin')}
           <div className="sidebar-user">
             <span>{user?.username}</span>
             <span className="user-badge">{roleLabel(user?.role)}</span>
@@ -1501,10 +1802,6 @@ function App() {
             )}
             {view === 'task-detail' && selectedTask && (
               <div className="topbar-right export-controls">
-                <label className="export-toggle">
-                  <input type="checkbox" checked={exportIncludeImages} onChange={(e) => setExportIncludeImages(e.target.checked)} />
-                  Kèm ảnh khi export
-                </label>
                 <button
                   className="topbar-btn"
                   disabled={isImportingLabels}
@@ -1512,10 +1809,18 @@ function App() {
                 >
                   {showImportLabelsForm ? 'Đóng form' : 'Import Labels'}
                 </button>
-                <button className="topbar-btn danger" onClick={handleDeleteTask}>Xóa Task</button>
                 <button className="topbar-btn" onClick={() => window.open(exportUrl('tasks', selectedTask.id))}>
                   Export Task
                 </button>
+                <label className="export-images-toggle" title="Kèm ảnh khi export task">
+                  <input
+                    type="checkbox"
+                    checked={exportIncludeImages}
+                    onChange={(e) => setExportIncludeImages(e.target.checked)}
+                  />
+                  {exportIncludeImages && <span>Có ảnh</span>}
+                </label>
+                <button className="topbar-btn danger" onClick={handleDeleteTask}>Delete Task</button>
               </div>
             )}
           </header>
@@ -1666,6 +1971,14 @@ function App() {
 
                 <div className="dashboard-section-header">
                   <h3>Jobs trong {taskLabel(selectedTask)}</h3>
+                  <button
+                    type="button"
+                    className="topbar-btn primary"
+                    disabled={selectedExportJobIds.size === 0}
+                    onClick={() => window.open(exportSelectedJobsUrl())}
+                  >
+                    Export jobs
+                  </button>
                 </div>
 
                 {selectedTaskJobs.length ? (
@@ -1673,6 +1986,7 @@ function App() {
                     <table className="jobs-table">
                       <thead>
                         <tr>
+                          <th className="col-job-pick" aria-label="Chọn job" />
                           <th>Job</th>
                           <th>Assignee</th>
                           <th>State</th>
@@ -1685,6 +1999,14 @@ function App() {
                       <tbody>
                         {selectedTaskJobs.map((job) => (
                           <tr key={job.id}>
+                            <td className="col-job-pick">
+                              <input
+                                type="checkbox"
+                                checked={selectedExportJobIds.has(job.id)}
+                                onChange={() => toggleExportJobPick(job.id)}
+                                aria-label={`Chọn job #${job.id} để export`}
+                              />
+                            </td>
                             <td>#{job.id}</td>
                             <td>
                               <select className="assignee-select" value={job.assignee_username || ''} onChange={(e) => handleUpdateAssignee(job.id, e.target.value)}>
@@ -1700,7 +2022,15 @@ function App() {
                             <td className="cell-muted">{formatDate(job.last_update)}</td>
                             <td className="cell-actions">
                               <button className="topbar-btn primary" onClick={() => openJob(job.id, job.task_id)}>Mở</button>
-                              <button className="topbar-btn" onClick={() => window.open(exportUrl('jobs', job.id))}>Export</button>
+                              <button className="topbar-btn" onClick={() => window.open(exportUrl('jobs', job.id, jobIncludesImages(job.id)))}>Export</button>
+                              <label className="export-images-toggle" title="Kèm ảnh khi export job này">
+                                <input
+                                  type="checkbox"
+                                  checked={jobIncludesImages(job.id)}
+                                  onChange={(e) => setJobExportImages((prev) => ({ ...prev, [job.id]: e.target.checked }))}
+                                />
+                                {jobIncludesImages(job.id) && <span>Có ảnh</span>}
+                              </label>
                             </td>
                           </tr>
                         ))}
@@ -1721,36 +2051,7 @@ function App() {
           </section>
         </main>
 
-        {showAdminModal && (
-          <div className="admin-overlay" onClick={() => setShowAdminModal(false)}>
-            <div className="admin-modal" onClick={(e) => e.stopPropagation()}>
-              <div className="admin-modal-header">
-                <h2>Quản lý Users</h2>
-                <button className="admin-close" onClick={() => setShowAdminModal(false)}>×</button>
-              </div>
-              <div className="admin-body">
-                <form onSubmit={handleCreateUser} className="admin-card">
-                  <h4>Tạo User</h4>
-                  <input value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} placeholder="Username" required />
-                  <input type="password" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} placeholder="Password" required />
-                  <select value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}>
-                    <option value="annotator">Annotator</option>
-                    <option value="reviewer">Reviewer</option>
-                    <option value="admin">Admin</option>
-                  </select>
-                  <input value={newUser.supervisor_username} onChange={(e) => setNewUser({ ...newUser, supervisor_username: e.target.value })} placeholder="Supervisor username" />
-                  <button type="submit">Tạo User</button>
-                </form>
-                <div className="admin-users-title">System Users</div>
-                <div className="user-list">
-                  {users.map((u) => (
-                    <span key={u.username} className="user-chip">{u.username} ({roleLabel(u.role)})</span>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        {renderAdminModal()}
       </div>
     );
   }
@@ -1759,9 +2060,7 @@ function App() {
     return (
       <div className={shellClass}>
         <aside className={sidebarClass}>
-          <div className="sidebar-header">
-            <h2 className="sidebar-brand">Dashboard</h2>
-          </div>
+          {renderSidebarHeader('Dashboard')}
           <div className="sidebar-user">
             <span>{user?.username}</span>
             <span className="user-badge">{roleLabel(user?.role)}</span>
@@ -1839,9 +2138,7 @@ function App() {
     <div className={shellClass}>
       {/* Sidebar Panel */}
       <aside className={sidebarClass}>
-        <div className="sidebar-header">
-          <h2 className="sidebar-brand">Image Captioning</h2>
-        </div>
+        {renderSidebarHeader('Image Captioning')}
         <div className="sidebar-user">
           <span>{user?.username}</span>
           <span className="user-badge">{roleLabel(user?.role)}</span>
@@ -1991,7 +2288,7 @@ function App() {
               <div className="canvas-stage" ref={stageRef}>
                 <div
                   ref={imageContainerRef}
-                  className={`image-container${renderedImageSize ? '' : ' image-container--pending'}${isDrawTool ? ' image-container--draw-mode' : ''}`}
+                  className={`image-container${renderedImageSize ? '' : ' image-container--pending'}${imageReady ? ' image-container--ready' : ''}${isDrawTool ? ' image-container--draw-mode' : ''}`}
                   onMouseDown={handleStageMouseDown}
                   onMouseMove={handleStageMouseMove}
                   onContextMenu={handleStageContextMenu}
@@ -2014,20 +2311,25 @@ function App() {
                     src={`${API_BASE}/api/jobs/${selectedJobId}/image/${filenameFromPath(currentImage.path)}?token=${token}`}
                     alt={filenameFromPath(currentImage.path)}
                     draggable={false}
-                    onLoad={(e) => setNaturalImageSize({ w: e.target.naturalWidth, h: e.target.naturalHeight })}
+                    onLoad={(e) => {
+                      setNaturalImageSize({ w: e.target.naturalWidth, h: e.target.naturalHeight });
+                      setImageReady(true);
+                    }}
                   />
-                  {visibleBoxes.map((box) => {
+                  {imageReady && visibleBoxes.map((box) => {
                     const color = classColor(box.class);
+                    const isSelected = selectedBoxId === box.id;
+                    const borderPx = (isSelected ? 2.625 : 1.75) / zoom;
                     return (
                       <div
                         key={box.id}
-                        className={`box-overlay ${selectedBoxId === box.id ? 'selected' : ''}`}
+                        className={`box-overlay ${isSelected ? 'selected' : ''}`}
                         style={{
                           left: `${box.x * 100}%`,
                           top: `${box.y * 100}%`,
                           width: `${box.w * 100}%`,
                           height: `${box.h * 100}%`,
-                          borderWidth: `${1.75 / zoom}px`,
+                          borderWidth: `${borderPx}px`,
                           ...(color
                             ? {
                                 '--box-color': color,
@@ -2037,7 +2339,7 @@ function App() {
                             : {}),
                         }}
                         onMouseDown={
-                          selectedBoxId === box.id && !isDrawTool
+                          isSelected && !isDrawTool
                             ? (e) => handleBoxMouseDown(e, box, 'move')
                             : undefined
                         }
@@ -2051,18 +2353,24 @@ function App() {
                         {(box.caption || box.ocr) && (
                           <span className="box-caption">{box.caption || box.ocr}</span>
                         )}
-                        {/* Point (resize handle) chỉ hiện khi box đang được chọn */}
-                        {selectedBoxId === box.id && (
+                        {isSelected && BOX_CORNERS.map((corner) => (
                           <div
-                            className="box-resize-handle"
-                            style={{ width: `${10 / zoom}px`, height: `${10 / zoom}px` }}
-                            onMouseDown={(e) => handleBoxMouseDown(e, box, 'resize')}
+                            key={corner}
+                            className={`box-corner-handle box-corner-${corner}`}
+                            style={{
+                              width: `${10 / zoom}px`,
+                              height: `${10 / zoom}px`,
+                              background: color || '#f59e0b',
+                            }}
+                            onMouseDown={(e) => handleBoxMouseDown(e, box, 'resize', corner)}
                           />
-                        )}
+                        ))}
                       </div>
                     );
                   })}
 
+                  {imageReady && (
+                  <>
                   {/* Segment đã chọn (viền + point) — nằm dưới lớp vẽ */}
                   <svg className="segment-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
                     {(currentImage.bboxes || [])
@@ -2137,6 +2445,8 @@ function App() {
                       }}
                     />
                   )}
+                  </>
+                  )}
                 </div>
               </div>
             ) : (
@@ -2149,21 +2459,8 @@ function App() {
 
           {/* Properties / Actions Sidebar */}
           <aside className="props-panel">
-            <div className="props-header">Workflow Details</div>
+            <div className="props-header">Annotation</div>
             <div className="props-body">
-              <div className="prop-field">
-                <span className="prop-label">Assignee</span>
-                <span className="prop-value">{jobDetail?.job?.assignee_username || '—'}</span>
-              </div>
-              <div className="prop-field">
-                <span className="prop-label">Workflow State</span>
-                <span className="prop-value">{jobDetail?.job?.state || 'Annotation'}</span>
-              </div>
-              <div className="prop-field">
-                <span className="prop-label">Action Status</span>
-                <span className="prop-value">{jobDetail?.job?.action || 'New'}</span>
-              </div>
-
               <div className="prop-field box-list-field">
                 <span className="prop-label">
                   Boxes ảnh hiện tại ({currentImage ? (currentImage.bboxes || []).length : 0})
@@ -2178,27 +2475,41 @@ function App() {
                   {(currentImage?.bboxes || []).map((box, idx) => {
                     const color = classColor(box.class);
                     const isSelected = selectedBoxId === box.id;
+                    const isHidden = box.visible === false;
                     const label = box.class || DEFAULT_BOX_CLASS;
                     const hint = box.caption || box.ocr;
                     return (
-                      <button
+                      <div
                         key={box.id}
-                        type="button"
-                        data-box-id={box.id}
-                        className={`box-list-item${isSelected ? ' active' : ''}`}
-                        title={hint || label}
-                        onClick={() => setSelectedBoxId(box.id)}
+                        className={`box-list-item${isSelected ? ' active' : ''}${isHidden ? ' box-list-item--hidden' : ''}`}
                       >
-                        <span
-                          className="box-list-dot"
-                          style={{ background: color || 'var(--text-muted)' }}
-                        />
-                        <span className="box-list-main">
-                          <span className="box-list-title">{label}</span>
-                          <span className="box-list-meta">#{idx + 1}</span>
-                        </span>
-                        {hint && <span className="box-list-hint">{hint}</span>}
-                      </button>
+                        <button
+                          type="button"
+                          data-box-id={box.id}
+                          className="box-list-select"
+                          title={hint || label}
+                          onClick={() => setSelectedBoxId(box.id)}
+                        >
+                          <span
+                            className="box-list-dot"
+                            style={{ background: color || 'var(--text-muted)' }}
+                          />
+                          <span className="box-list-main">
+                            <span className="box-list-title">{label}</span>
+                            <span className="box-list-meta">#{idx + 1}</span>
+                          </span>
+                          {hint && <span className="box-list-hint">{hint}</span>}
+                        </button>
+                        <button
+                          type="button"
+                          className={`box-list-eye${isHidden ? ' off' : ''}`}
+                          title={isHidden ? 'Hiện box trên canvas' : 'Ẩn box trên canvas'}
+                          disabled={!canEdit}
+                          onClick={() => toggleBoxVisibility(box.id)}
+                        >
+                          <ToolIconEye off={isHidden} />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -2223,28 +2534,23 @@ function App() {
               </div>
 
               <div className="prop-actions" style={{ marginTop: '1rem' }}>
-                <button className="topbar-btn primary" onClick={advanceJob} disabled={!canEdit} title={canEdit ? '' : 'Chế độ chỉ xem'}>
-                  Completed (Advance)
+                <button
+                  className="topbar-btn success"
+                  onClick={advanceJob}
+                  disabled={!canEdit}
+                  title={canEdit ? '' : 'Chế độ chỉ xem'}
+                >
+                  Completed
                 </button>
-                <button className="topbar-btn danger" onClick={rejectJob} disabled={!canEdit} title={canEdit ? '' : 'Chế độ chỉ xem'}>
-                  Reject
-                </button>
-                {user?.role === 'admin' && (
-                  <>
-                    <hr style={{ border: '0', height: '1px', background: 'var(--border)', margin: '.5rem 0' }} />
-                    <label className="export-toggle">
-                      <input type="checkbox" checked={exportIncludeImages} onChange={(e) => setExportIncludeImages(e.target.checked)} />
-                      Kèm ảnh
-                    </label>
-                    <button className="topbar-btn" onClick={() => window.open(exportUrl('jobs', selectedJobId))}>
-                      Export Job ZIP
-                    </button>
-                    {selectedTaskId && (
-                      <button className="topbar-btn" onClick={() => window.open(exportUrl('tasks', selectedTaskId))}>
-                        Export Task ZIP
-                      </button>
-                    )}
-                  </>
+                {(user?.role === 'reviewer' || user?.role === 'admin') && (
+                  <button
+                    className="topbar-btn danger"
+                    onClick={rejectJob}
+                    disabled={!canEdit}
+                    title={canEdit ? '' : 'Chế độ chỉ xem'}
+                  >
+                    Rejected
+                  </button>
                 )}
               </div>
             </div>
@@ -2378,40 +2684,7 @@ function App() {
         </div>
       )}
 
-      {/* Admin Panel Modal Overlay */}
-      {showAdminModal && (
-        <div className="admin-overlay" onClick={() => setShowAdminModal(false)}>
-          <div className="admin-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="admin-modal-header">
-              <h2>Admin Management operations</h2>
-              <button className="admin-close" onClick={() => setShowAdminModal(false)}>×</button>
-            </div>
-            <div className="admin-body">
-              <form onSubmit={handleCreateUser} className="admin-card">
-                <h4>Tạo User</h4>
-                <input value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} placeholder="Username" required />
-                <input type="password" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} placeholder="Password" required />
-                <select value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}>
-                  <option value="annotator">Annotator</option>
-                  <option value="reviewer">Reviewer</option>
-                  <option value="admin">Admin</option>
-                </select>
-                <input value={newUser.supervisor_username} onChange={(e) => setNewUser({ ...newUser, supervisor_username: e.target.value })} placeholder="Supervisor username" />
-                <button type="submit">Tạo User</button>
-              </form>
-
-              <div className="admin-users-title">System Users</div>
-              <div className="user-list">
-                {users.map((u) => (
-                  <span key={u.username} className="user-chip">
-                    {u.username} ({roleLabel(u.role)})
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderAdminModal()}
 
       {/* Pop-up message/toast notifications */}
       {message && <div className="toast">{message}</div>}

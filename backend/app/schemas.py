@@ -11,6 +11,12 @@ class UserCreate(BaseModel):
     supervisor_username: Optional[str] = None
 
 
+class UserUpdate(BaseModel):
+    password: Optional[str] = None
+    role: Optional[str] = None
+    supervisor_username: Optional[str] = None
+
+
 class UserOut(BaseModel):
     username: str
     role: str
@@ -80,6 +86,7 @@ class BoxItem(BaseModel):
     ocr: Optional[str] = ""
     class_: Optional[str] = Field(default=None, alias="class")
     segment: List[List[float]] = Field(default_factory=list)
+    visible: Optional[bool] = True
 
 
 class AnnotationItem(BaseModel):
