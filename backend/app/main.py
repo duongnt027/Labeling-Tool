@@ -936,6 +936,14 @@ def me(user: User = Depends(get_current_user_dep)):
     return UserOut.model_validate(user)
 
 
+@app.post("/auth/refresh", response_model=TokenResponse)
+def refresh_session(user: User = Depends(get_current_user_dep), db: Session = Depends(get_db)):
+    """Cấp token mới khi token hiện tại còn hợp lệ — frontend gọi định kỳ để tránh hết hạn giữa phiên làm việc."""
+    token = create_access_token({"sub": user.username}, expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    logger.info("Token refresh: %s", user.username)
+    return TokenResponse(access_token=token, user=UserOut.model_validate(user))
+
+
 @app.post("/auth/logout")
 def logout(user: User = Depends(get_current_user_dep)):
     logger.info("Logout: %s", user.username)

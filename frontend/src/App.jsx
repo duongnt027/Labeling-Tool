@@ -1,8 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 const API_BASE = '';
+const SESSION_KEEPALIVE_MS = 15 * 60 * 1000;
+const DRAFT_STORAGE_PREFIX = 'annotation-draft:';
 
 const filenameFromPath = (path) => (path ? path.split('/').pop() : '');
+
+const parseErrorDetail = (data) => {
+  if (!data?.detail) return 'Request failed';
+  if (typeof data.detail === 'string') return data.detail;
+  if (Array.isArray(data.detail)) return data.detail.map((d) => d.msg || String(d)).join(', ');
+  return 'Request failed';
+};
+
+const applyTokenToUrl = (url, authToken) => {
+  if (!authToken || !url.includes('token=')) return url;
+  return url.replace(/([?&])token=[^&]*/, `$1token=${encodeURIComponent(authToken)}`);
+};
+
+const draftStorageKey = (jobId) => `${DRAFT_STORAGE_PREFIX}${jobId}`;
 
 // Class mặc định gán sẵn cho mọi Bbox/Segment mới tạo — người dùng có thể sửa lại sau.
 const DEFAULT_BOX_CLASS = 'Object';
@@ -189,21 +205,110 @@ function App() {
   const lastMousePosRef = useRef({ x: 0.5, y: 0.5 });
   const pendingSaveRef = useRef(null); // { timer, data } — debounce lưu text field để tránh race giữa các request
   const adminFormRef = useRef(null);
+  const tokenRef = useRef(token);
+  const refreshInFlightRef = useRef(null);
   const [adminListHeight, setAdminListHeight] = useState(null);
 
+  useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
 
-  const fetchJson = async (url, options = {}) => {
-    const res = await fetch(url, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(options.headers || {}),
-      },
-    });
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
-    if (!res.ok) throw new Error(data.detail || 'Request failed');
+  const persistDraft = (jobId, draftAnnotations) => {
+    if (!jobId || !draftAnnotations?.length) return;
+    try {
+      localStorage.setItem(
+        draftStorageKey(jobId),
+        JSON.stringify({ annotations: draftAnnotations, savedAt: Date.now() })
+      );
+    } catch (e) {
+      console.error('Draft backup failed:', e);
+    }
+  };
+
+  const clearDraft = (jobId) => {
+    if (!jobId) return;
+    localStorage.removeItem(draftStorageKey(jobId));
+  };
+
+  const showToast = (msg) => {
+    setMessage(msg);
+    setTimeout(() => {
+      setMessage((prev) => (prev === msg ? '' : prev));
+    }, 4000);
+  };
+
+  const applySessionToken = (accessToken, sessionUser) => {
+    localStorage.setItem('token', accessToken);
+    tokenRef.current = accessToken;
+    setToken(accessToken);
+    if (sessionUser) setUser(sessionUser);
+  };
+
+  const invalidateSession = (reason) => {
+    if (selectedJobId && annotations.length) {
+      persistDraft(selectedJobId, annotations);
+    }
+    localStorage.removeItem('token');
+    tokenRef.current = '';
+    setToken('');
+    setUser(null);
+    showToast(reason || 'Phiên đăng nhập hết hạn. Bản nháp đã lưu tạm trên trình duyệt — đăng nhập lại để khôi phục.');
+  };
+
+  const refreshSession = async () => {
+    const currentToken = tokenRef.current;
+    if (!currentToken) throw new Error('Unauthorized');
+    if (refreshInFlightRef.current) return refreshInFlightRef.current;
+
+    refreshInFlightRef.current = (async () => {
+      const res = await fetch(applyTokenToUrl(`${API_BASE}/auth/refresh?token=${currentToken}`, currentToken), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${currentToken}` },
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : {};
+      if (!res.ok) throw new Error(parseErrorDetail(data));
+      applySessionToken(data.access_token, data.user);
+      return data.access_token;
+    })();
+
+    try {
+      return await refreshInFlightRef.current;
+    } finally {
+      refreshInFlightRef.current = null;
+    }
+  };
+
+  const fetchJson = async (url, options = {}, { retryAuth = true } = {}) => {
+    const request = async (authToken) => {
+      const requestUrl = applyTokenToUrl(url, authToken);
+      const res = await fetch(requestUrl, {
+        ...options,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          ...(options.headers || {}),
+        },
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : {};
+      return { res, data };
+    };
+
+    let authToken = tokenRef.current;
+    let { res, data } = await request(authToken);
+
+    if (res.status === 401 && retryAuth && authToken) {
+      try {
+        authToken = await refreshSession();
+        ({ res, data } = await request(authToken));
+      } catch (refreshErr) {
+        invalidateSession('Phiên đăng nhập hết hạn. Bản nháp đã lưu tạm trên trình duyệt — đăng nhập lại để khôi phục.');
+        throw refreshErr;
+      }
+    }
+
+    if (!res.ok) throw new Error(parseErrorDetail(data));
     return data;
   };
 
@@ -227,12 +332,26 @@ function App() {
       }
     } catch (err) {
       console.error(err);
+      if (!tokenRef.current) return;
       showToast(err.message);
     }
   };
 
   useEffect(() => {
     refreshData();
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return undefined;
+    const keepAlive = () => {
+      if (document.visibilityState === 'hidden') return;
+      refreshSession().catch((err) => {
+        console.error('Session keepalive failed:', err);
+      });
+    };
+    keepAlive();
+    const timer = setInterval(keepAlive, SESSION_KEEPALIVE_MS);
+    return () => clearInterval(timer);
   }, [token]);
 
   useEffect(() => {
@@ -286,18 +405,37 @@ function App() {
       // detail ngay dưới) sẽ phản ánh đúng ai đang giữ — frontend dựa vào đó
       // để tự chuyển sang chế độ chỉ xem (canEdit ở dưới).
       try {
-        await fetchJson(`${API_BASE}/api/jobs/${jobIdToOpen}/open?token=${token}`, { method: 'POST' });
+        await fetchJson(`${API_BASE}/api/jobs/${jobIdToOpen}/open?token=${tokenRef.current}`, { method: 'POST' });
       } catch (err) {
         console.error(err);
+        if (!tokenRef.current) return;
         showToast(err.message);
         setSelectedJobId(null);
         setView((v) => (v === 'annotate' ? (user?.role === 'admin' ? 'task-detail' : 'dashboard') : v));
         return;
       }
       try {
-        const detail = await fetchJson(`${API_BASE}/api/jobs/${jobIdToOpen}?token=${token}`);
+        const detail = await fetchJson(`${API_BASE}/api/jobs/${jobIdToOpen}?token=${tokenRef.current}`);
         setJobDetail(detail);
-        setAnnotations(detail.annotations || []);
+        let loadedAnnotations = detail.annotations || [];
+        const draftRaw = localStorage.getItem(draftStorageKey(jobIdToOpen));
+        if (draftRaw) {
+          try {
+            const draft = JSON.parse(draftRaw);
+            if (draft.annotations?.length) {
+              const restore = window.confirm('Có bản nháp chưa lưu từ phiên trước. Khôi phục bản nháp?');
+              if (restore) {
+                loadedAnnotations = draft.annotations;
+                showToast('Đã khôi phục bản nháp — nhấn Ctrl+S để lưu lên server');
+              } else {
+                clearDraft(jobIdToOpen);
+              }
+            }
+          } catch (e) {
+            console.error('Draft restore failed:', e);
+          }
+        }
+        setAnnotations(loadedAnnotations);
         setCurrentIndex(0);
         setSelectedBoxId(null);
         setActiveTool('pan');
@@ -313,6 +451,7 @@ function App() {
         }
       } catch (err) {
         console.error(err);
+        if (!tokenRef.current) return;
         showToast(err.message);
       }
     })();
@@ -364,30 +503,29 @@ function App() {
     setBoxClassDraft(selectedBox ? selectedBox.class || '' : '');
   }, [currentImage, selectedBoxId]);
 
-  const showToast = (msg) => {
-    setMessage(msg);
-    setTimeout(() => {
-      setMessage((prev) => (prev === msg ? '' : prev));
-    }, 4000);
-  };
-
   const saveAnnotations = async (nextAnnotations) => {
-    if (!selectedJobId) return;
+    if (!selectedJobId) return false;
     // Chốt chặn cuối cùng ở frontend (mọi đường lưu — commitChange, debounce
     // gõ text, undo/redo, Ctrl+S — đều đi qua đây): không có quyền lưu thì
     // báo rõ và không gọi API, dù có lỡ sót chỗ nào chưa disable UI phía trên.
     // Backend (save_annotations) vẫn tự chặn lại lần nữa nếu request lọt qua.
     if (!canEdit) {
       showToast(`Không thể lưu: job đang được ${jobLock?.locked_by} chỉnh sửa (bạn đang ở chế độ chỉ xem)`);
-      return;
+      return false;
     }
     try {
-      await fetchJson(`${API_BASE}/api/jobs/${selectedJobId}/annotations?token=${token}`, {
+      await fetchJson(`${API_BASE}/api/jobs/${selectedJobId}/annotations?token=${tokenRef.current}`, {
         method: 'POST',
         body: JSON.stringify(nextAnnotations),
       });
+      clearDraft(selectedJobId);
+      return true;
     } catch (err) {
-      showToast('Error saving: ' + err.message);
+      if (tokenRef.current) {
+        persistDraft(selectedJobId, nextAnnotations);
+        showToast('Error saving: ' + err.message);
+      }
+      return false;
     }
   };
 
@@ -422,6 +560,14 @@ function App() {
     if (reason) showToast(reason);
   };
 
+  useEffect(() => {
+    if (!selectedJobId || !annotations.length || view !== 'annotate') return undefined;
+    const timer = setTimeout(() => {
+      persistDraft(selectedJobId, annotations);
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [annotations, selectedJobId, view]);
+
   const handleLogin = async (event) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
@@ -431,10 +577,8 @@ function App() {
     try {
       const res = await fetch(`${API_BASE}/auth/login?${params.toString()}`);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Login failed');
-      localStorage.setItem('token', data.access_token);
-      setToken(data.access_token);
-      setUser(data.user);
+      if (!res.ok) throw new Error(parseErrorDetail(data));
+      applySessionToken(data.access_token, data.user);
       setView(data.user?.role === 'admin' ? 'tasks' : 'dashboard');
     } catch (err) {
       showToast(err.message);
@@ -455,6 +599,7 @@ function App() {
       }
     }
     localStorage.removeItem('token');
+    tokenRef.current = '';
     setToken('');
     setUser(null);
     setSelectedJobId(null);
@@ -653,6 +798,26 @@ function App() {
       };
     });
     commitChange(next, 'Box visibility toggled');
+  };
+
+  const allBoxesVisible = useMemo(() => {
+    const boxes = currentImage?.bboxes || [];
+    return boxes.length > 0 && boxes.every((b) => b.visible !== false);
+  }, [currentImage?.bboxes]);
+
+  const toggleAllBoxesVisibility = () => {
+    if (!currentImage || !canEdit) return;
+    const boxes = currentImage.bboxes || [];
+    if (boxes.length === 0) return;
+    const showAll = !allBoxesVisible;
+    const next = annotations.map((item) => {
+      if (item.id !== currentImage.id) return item;
+      return {
+        ...item,
+        bboxes: boxes.map((box) => ({ ...box, visible: showAll })),
+      };
+    });
+    commitChange(next, showAll ? 'All boxes shown' : 'All boxes hidden');
   };
 
   const exportUrl = (kind, id, includeImages = exportIncludeImages) => {
@@ -1093,12 +1258,18 @@ function App() {
           showToast(`Chế độ chỉ xem: job đang được ${jobLock?.locked_by} chỉnh sửa, không thể lưu`);
           return;
         }
-        if (pendingSaveRef.current) {
-          flushPendingSave();
-        } else {
-          saveAnnotations(annotations);
-        }
-        showToast('Đã lưu');
+        (async () => {
+          let saved = false;
+          if (pendingSaveRef.current) {
+            clearTimeout(pendingSaveRef.current.timer);
+            const data = pendingSaveRef.current.data;
+            pendingSaveRef.current = null;
+            saved = await saveAnnotations(data);
+          } else {
+            saved = await saveAnnotations(annotations);
+          }
+          if (saved) showToast('Đã lưu');
+        })();
         return;
       }
 
@@ -2462,9 +2633,20 @@ function App() {
             <div className="props-header">Annotation</div>
             <div className="props-body">
               <div className="prop-field box-list-field">
-                <span className="prop-label">
-                  Boxes ảnh hiện tại ({currentImage ? (currentImage.bboxes || []).length : 0})
-                </span>
+                <div className="box-list-field-header">
+                  <span className="prop-label">
+                    Boxes ({currentImage ? (currentImage.bboxes || []).length : 0})
+                  </span>
+                  <button
+                    type="button"
+                    className={`box-list-eye box-list-eye--all${allBoxesVisible ? '' : ' off'}`}
+                    title={allBoxesVisible ? 'Ẩn tất cả box trên canvas' : 'Hiện tất cả box trên canvas'}
+                    disabled={!canEdit || !currentImage || (currentImage.bboxes || []).length === 0}
+                    onClick={toggleAllBoxesVisibility}
+                  >
+                    <ToolIconEye off={!allBoxesVisible} />
+                  </button>
+                </div>
                 <div className="box-list" ref={boxListRef}>
                   {!currentImage && (
                     <span className="prop-value" style={{ opacity: 0.6 }}>Chưa chọn ảnh</span>

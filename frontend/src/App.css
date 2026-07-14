@@ -541,6 +541,12 @@ button, input, textarea, select { font: inherit; }
 
 /* Danh sách box của ảnh đang xem — cột phải, click để chọn/highlight trên canvas */
 .box-list-field { min-height: 0; flex: 1; }
+.box-list-field-header {
+  display: flex; align-items: center; justify-content: space-between; gap: .35rem;
+}
+.box-list-eye--all {
+  width: 1.65rem; height: 1.65rem; margin: 0;
+}
 .box-list {
   display: flex; flex-direction: column; gap: .3rem;
   min-height: 3rem; max-height: min(36vh, 320px);
