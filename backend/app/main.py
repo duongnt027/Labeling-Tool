@@ -91,6 +91,52 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
 
+
+def is_junk_path(path: Path) -> bool:
+    """Bỏ metadata macOS (__MACOSX, .DS_Store, AppleDouble ._*)."""
+    if path.name == ".DS_Store" or path.name.startswith("._"):
+        return True
+    return "__MACOSX" in path.parts
+
+
+def should_skip_zip_member(name: str) -> bool:
+    norm = name.replace("\\", "/")
+    if norm.startswith("__MACOSX/") or "/__MACOSX/" in norm:
+        return True
+    base = Path(norm).name
+    return base.startswith("._") or base == ".DS_Store"
+
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for member in zf.infolist():
+        if should_skip_zip_member(member.filename):
+            continue
+        zf.extract(member, dest)
+
+
+def cleanup_junk_files(root: Path) -> None:
+    for path in sorted(root.rglob("*"), reverse=True):
+        if path.is_file() and is_junk_path(path):
+            path.unlink(missing_ok=True)
+        elif path.is_dir() and path.name == "__MACOSX":
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def json_looks_like_annos(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return False
+    if not isinstance(data, list):
+        return False
+    if not data:
+        return True
+    return all(
+        isinstance(item, dict) and (item.get("path") or item.get("filename"))
+        for item in data
+    )
+
 # 3 user mặc định duy nhất sau khi migrate/reset (mục "User Roles" trong offer.md).
 DEFAULT_USERS = [
     {"username": "admin", "password": "1", "role": "admin", "supervisor_username": None},
@@ -242,7 +288,7 @@ def is_task_creator(user: User, job: Job, db: Session) -> bool:
 
 
 def is_image_file(path: Path) -> bool:
-    return path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+    return path.is_file() and not is_junk_path(path) and path.suffix.lower() in IMAGE_EXTENSIONS
 
 
 def count_images_in_dir(path: Path) -> int:
@@ -268,7 +314,7 @@ def resolve_images_source(source: Path) -> Optional[Path]:
 def describe_mount_entry(entry: Path, root: Path) -> Optional[MountDatasetOut]:
     images_source = resolve_images_source(entry)
     image_count = count_images_in_dir(images_source) if images_source else 0
-    has_annos = (entry / "annos.json").is_file()
+    has_annos = find_annos_path(entry) is not None
     has_nested_dirs = any(child.is_dir() for child in entry.iterdir()) if entry.is_dir() else False
     if not images_source and not has_annos and not has_nested_dirs:
         return None
@@ -619,11 +665,20 @@ def ensure_annotations_for_images(task_id: int, job_id: int):
 
 def find_annos_path(source: Path) -> Optional[Path]:
     direct = source / "annos.json"
-    if direct.is_file():
+    if direct.is_file() and not is_junk_path(direct):
         return direct
     for candidate in sorted(source.rglob("annos.json")):
-        if candidate.is_file():
+        if candidate.is_file() and not is_junk_path(candidate):
             return candidate
+
+    # ZIP thường có đúng 1 file .json annotation (không tên annos.json) cạnh folder ảnh.
+    json_candidates = [
+        p
+        for p in sorted(source.rglob("*.json"))
+        if p.is_file() and not is_junk_path(p) and p.name != "annos.json" and json_looks_like_annos(p)
+    ]
+    if len(json_candidates) == 1:
+        return json_candidates[0]
     return None
 
 
@@ -652,6 +707,7 @@ def normalize_task_dataset(task_dir: Path) -> Path:
     elif not target_annos.exists():
         write_json_atomic(target_annos, [])
 
+    cleanup_junk_files(task_dir)
     return target_images
 
 
@@ -764,16 +820,20 @@ async def extract_labels_from_upload(file: UploadFile) -> list:
             with tempfile.TemporaryDirectory() as extract_dir:
                 extract_path = Path(extract_dir)
                 with zipfile.ZipFile(temp_path, "r") as zf:
-                    zf.extractall(extract_path)
+                    safe_extract_zip(zf, extract_path)
+                cleanup_junk_files(extract_path)
                 annos_path = find_annos_path(extract_path)
                 if not annos_path:
-                    raise HTTPException(status_code=400, detail="Không tìm thấy annos.json trong file ZIP")
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Không tìm thấy file annotation (.json) hợp lệ trong file ZIP",
+                    )
                 return parse_annos_payload(annos_path.read_bytes())
         finally:
             temp_path.unlink(missing_ok=True)
     if filename.endswith(".json"):
         return parse_annos_payload(content)
-    raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file .json hoặc .zip chứa annos.json")
+    raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file .json hoặc .zip chứa file annotation .json")
 
 
 def merge_labels_into_annos(annos: list, labels_by_filename: dict, image_dir: Optional[Path] = None) -> tuple[list, int]:
@@ -1252,7 +1312,8 @@ async def import_task(
             temp_path = Path(tmp.name)
         try:
             with zipfile.ZipFile(temp_path, "r") as zf:
-                zf.extractall(task_dir)
+                safe_extract_zip(zf, task_dir)
+            cleanup_junk_files(task_dir)
         finally:
             temp_path.unlink(missing_ok=True)
         normalize_task_dataset(task_dir)
