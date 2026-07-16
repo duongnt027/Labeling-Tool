@@ -608,6 +608,8 @@ function App() {
     setBoxCaptionDraft(selectedBox ? selectedBox.caption || '' : '');
     setBoxOcrDraft(selectedBox ? selectedBox.ocr || '' : '');
     setBoxClassDraft(selectedBox ? selectedBox.class || '' : '');
+    setBoxClassFilterDraft(selectedBox ? selectedBox.class || '' : '');
+    setShowBoxClassPicker(false);
   }, [currentImage, selectedBoxId]);
 
   const saveAnnotations = async (nextAnnotations) => {
@@ -1403,11 +1405,50 @@ function App() {
 
       setTaskLabels((prev) => prev.filter((l) => l.name !== labelName));
       if (drawBoxClass === labelName) setDrawBoxClass(DEFAULT_BOX_CLASS);
-      if (boxClassDraft === labelName) setBoxClassDraft(DEFAULT_BOX_CLASS);
+      if (boxClassDraft === labelName) {
+        setBoxClassDraft(DEFAULT_BOX_CLASS);
+        setBoxClassFilterDraft(DEFAULT_BOX_CLASS);
+      }
       showToast(`Đã xóa nhãn ${labelName}`);
     } catch (err) {
       showToast('Không xóa được nhãn: ' + err.message);
     }
+  };
+
+  const closeBoxClassPicker = (revert = true) => {
+    setShowBoxClassPicker(false);
+    if (revert) setBoxClassFilterDraft(boxClassDraft || '');
+  };
+
+  const renderBoxClassSuggestions = () => {
+    if (!showBoxClassPicker) return null;
+    return (
+      <div
+        className="bbox-class-popover bbox-class-popover--footer bbox-class-popover--suggest-only"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="bbox-class-list">
+          {filteredBoxClassOptions.length === 0 && boxClassFilterDraft.trim() && (
+            <span className="bbox-class-empty">Không có class khớp — Enter để tạo mới</span>
+          )}
+          {filteredBoxClassOptions.map((name) => (
+            <button
+              key={name}
+              type="button"
+              className={`bbox-class-option${boxClassDraft === name ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => selectBoxClass(name)}
+            >
+              <span
+                className="bbox-class-dot"
+                style={{ background: classColor(name) || 'var(--text-muted)' }}
+              />
+              <span className="bbox-class-name">{name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    );
   };
 
   const renderClassPickerPopover = ({
@@ -1510,13 +1551,18 @@ function App() {
     setContextMenu(null);
     setBoxClassFilterDraft(boxClassDraft || '');
     setShowBoxClassPicker(true);
-    setTimeout(() => boxClassPickerInputRef.current?.focus(), 30);
+    setTimeout(() => {
+      const input = boxClassPickerInputRef.current;
+      if (!input) return;
+      input.focus();
+      input.select();
+    }, 30);
   };
 
   const selectBoxClass = async (name) => {
     setBoxClassDraft(name);
+    setBoxClassFilterDraft(name);
     setShowBoxClassPicker(false);
-    setBoxClassFilterDraft('');
     await commitSelectedBoxClass(name);
   };
 
@@ -1524,8 +1570,8 @@ function App() {
     const canonical = await resolveLabelName(boxClassFilterDraft);
     if (!canonical) return;
     setBoxClassDraft(canonical);
+    setBoxClassFilterDraft(canonical);
     setShowBoxClassPicker(false);
-    setBoxClassFilterDraft('');
     await commitSelectedBoxClass(canonical);
   };
 
@@ -1543,12 +1589,11 @@ function App() {
     if (!showBoxClassPicker) return undefined;
     const closePicker = (event) => {
       if (event.target.closest('.bbox-class-popover') || event.target.closest('.box-class-anchor')) return;
-      setShowBoxClassPicker(false);
-      setBoxClassFilterDraft('');
+      closeBoxClassPicker(true);
     };
     window.addEventListener('mousedown', closePicker);
     return () => window.removeEventListener('mousedown', closePicker);
-  }, [showBoxClassPicker]);
+  }, [showBoxClassPicker, boxClassDraft]);
 
   // Class được chuẩn hóa qua backend (mục 8, 12 offer.md) khi commit (blur/Enter).
   const commitSelectedBoxClass = async (rawValue) => {
@@ -1840,8 +1885,7 @@ function App() {
         case 'escape':
           event.preventDefault();
           if (showBoxClassPicker) {
-            setShowBoxClassPicker(false);
-            setBoxClassFilterDraft('');
+            closeBoxClassPicker(true);
             break;
           }
           if (showBboxClassPicker) {
@@ -3511,36 +3555,43 @@ function App() {
           </div>
           <div className="caption-group box-class-anchor">
             <span className="caption-label">Bbox Class (C)</span>
-            <button
-              type="button"
-              className="box-class-trigger"
-              onClick={openBoxClassPicker}
-              disabled={!selectedBoxId || !canEdit}
-              title={selectedBoxId ? 'Chọn hoặc tạo class (C)' : 'Chọn hoặc vẽ 1 Bbox'}
-            >
-              {boxClassDraft ? (
-                <>
-                  <span
-                    className="bbox-class-dot"
-                    style={{ background: classColor(boxClassDraft) || 'var(--text-muted)' }}
-                  />
-                  <span className="box-class-trigger-name">{boxClassDraft}</span>
-                </>
-              ) : (
-                <span className="box-class-trigger-placeholder">Chọn class...</span>
-              )}
-            </button>
-            {showBoxClassPicker && renderClassPickerPopover({
-              title: 'Class của box',
-              options: filteredBoxClassOptions,
-              activeName: boxClassDraft,
-              draft: boxClassFilterDraft,
-              onDraftChange: setBoxClassFilterDraft,
-              onSelect: selectBoxClass,
-              onCreate: createBoxClass,
-              inputRef: boxClassPickerInputRef,
-              popoverClassName: 'bbox-class-popover--footer',
-            })}
+            <div className="box-class-field">
+              <div className={`box-class-input-wrap${!selectedBoxId || !canEdit ? ' is-disabled' : ''}`}>
+                <span
+                  className="bbox-class-dot"
+                  style={{ background: classColor(boxClassFilterDraft || boxClassDraft) || 'var(--text-muted)' }}
+                />
+                <input
+                  ref={boxClassPickerInputRef}
+                  className="box-class-input"
+                  value={boxClassFilterDraft}
+                  onChange={(e) => {
+                    setBoxClassFilterDraft(e.target.value);
+                    setShowBoxClassPicker(true);
+                  }}
+                  onFocus={() => {
+                    if (!selectedBoxId || !canEdit) return;
+                    setShowBoxClassPicker(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      createBoxClass();
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      closeBoxClassPicker(true);
+                    }
+                  }}
+                  placeholder={selectedBoxId ? 'Gõ để lọc class...' : 'Chọn hoặc vẽ 1 Bbox'}
+                  disabled={!selectedBoxId || !canEdit}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              {renderBoxClassSuggestions()}
+            </div>
           </div>
           <div className="caption-actions">
             {activeTool === 'segment' && segmentDraft.length > 0 && (

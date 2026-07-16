@@ -54,33 +54,23 @@ services:
       - '5173:5173'
     command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
 
-  # Public tunnel qua ngrok — nằm trong profile "ngrok" nên mặc định KHÔNG chạy
-  # nếu dùng `docker compose --profile ngrok up`. Nhưng nếu .env có
-  # COMPOSE_PROFILES=ngrok thì `docker compose up` bình thường sẽ tự chạy luôn
-  # service này (không cần thêm --profile ở dòng lệnh).
+  # Public tunnel qua Cloudflare (Quick Tunnel — miễn phí, không cần tài khoản).
+  # Nằm trong profile "tunnel" nên mặc định KHÔNG chạy khi `docker compose up`.
+  # Nếu .env có COMPOSE_PROFILES=tunnel thì `docker compose up` sẽ tự chạy luôn.
   # Cách dùng:
-  #   1. Lấy NGROK_AUTHTOKEN tại https://dashboard.ngrok.com/get-started/your-authtoken
-  #   2. Thêm vào .env:  NGROK_AUTHTOKEN=xxxxx  và  COMPOSE_PROFILES=ngrok
-  #   3. docker compose up -d   (ngrok sẽ tự chạy cùng backend/frontend)
-  #   4. Xem URL public: curl http://localhost:4041/api/tunnels | jq -r '.tunnels[0].public_url'
-  #      hoặc mở http://localhost:4040 trên trình duyệt, hoặc chạy scripts/ngrok-url.sh
-  ngrok:
-    image: ngrok/ngrok:latest
+  #   1. (Tuỳ chọn) Thêm vào .env: COMPOSE_PROFILES=tunnel
+  #   2. docker compose up -d
+  #      hoặc: docker compose --profile tunnel up -d cloudflared
+  #   3. Lấy URL public: ./scripts/tunnel-url.sh
+  #      hoặc: docker compose logs cloudflared | grep trycloudflare
+  cloudflared:
+    image: cloudflare/cloudflared:latest
     restart: unless-stopped
-    environment:
-      # Lấy tại https://dashboard.ngrok.com/get-started/your-authtoken rồi điền vào .env.
-      # Dùng default rỗng (không dùng ${VAR:?...}) để không làm hỏng `docker compose up`
-      # bình thường khi chưa cấu hình ngrok — thiếu token thì chỉ riêng service này lỗi.
-      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
-    command: ['http', 'frontend:5173', '--log=stdout']
-    ports:
-      # Map ra 4041 (không phải 4040 mặc định) để tránh đụng port nếu máy host
-      # đã có sẵn 1 tiến trình ngrok khác đang chạy trên 4040.
-      - '4041:4040'
+    command: ['tunnel', '--no-autoupdate', '--url', 'http://frontend:5173', '--loglevel', 'info']
     depends_on:
       - frontend
     profiles:
-      - ngrok
+      - tunnel
 
 volumes:
   postgres_data:

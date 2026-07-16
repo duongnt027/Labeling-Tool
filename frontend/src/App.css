@@ -468,8 +468,55 @@ button, input, textarea, select { font: inherit; }
   left: 0;
   width: min(240px, 92vw);
 }
+.bbox-class-popover--footer.bbox-class-popover--suggest-only {
+  bottom: calc(100% + .25rem);
+  top: auto;
+  left: 0;
+  right: 0;
+  width: auto;
+}
 .box-class-anchor {
   position: relative;
+}
+.box-class-field {
+  position: relative;
+}
+.box-class-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  width: 100%;
+  min-height: 52px;
+  padding: .45rem .6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  transition: border var(--transition), box-shadow var(--transition);
+}
+.box-class-input-wrap:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px var(--accent-glow);
+}
+.box-class-input-wrap.is-disabled {
+  opacity: 0.55;
+}
+.box-class-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: .82rem;
+}
+.box-class-input:disabled {
+  cursor: not-allowed;
+}
+.box-class-input::placeholder {
+  color: var(--text-muted);
+}
+.bbox-class-popover--suggest-only .bbox-class-list {
+  max-height: 8rem;
 }
 .box-class-trigger {
   display: flex;

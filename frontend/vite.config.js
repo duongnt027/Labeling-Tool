@@ -6,8 +6,8 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 5173,
-    // Cho phép truy cập qua hostname public của ngrok (mặc định Vite chặn Host
-    // header lạ để tránh DNS rebinding). Cần thiết để public web qua ngrok.
+    // Cho phép truy cập qua hostname public của Cloudflare Tunnel (mặc định Vite chặn Host
+    // header lạ để tránh DNS rebinding). Cần thiết khi public web qua trycloudflare.com.
     allowedHosts: true,
     proxy: {
       '/api': {
