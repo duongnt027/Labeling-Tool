@@ -20,10 +20,15 @@ const applyTokenToUrl = (url, authToken) => {
 
 const draftStorageKey = (jobId) => `${DRAFT_STORAGE_PREFIX}${jobId}`;
 
+const annosSignature = (annos) => JSON.stringify(annos || []);
+
 // Class mặc định gán sẵn cho mọi Bbox/Segment mới tạo — người dùng có thể sửa lại sau.
 const DEFAULT_BOX_CLASS = 'Object';
 // Point segment nhỏ hơn handle bbox 0.25 (10px → 7.5px trên màn hình).
 const SEGMENT_POINT_PX = 7.5;
+const BOX_BORDER_PX = 1.75;
+const BOX_BORDER_SELECTED_PX = 2.625;
+const BOX_CORNER_PX = 10;
 
 const ToolIconBbox = () => (
   <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
@@ -57,6 +62,14 @@ const ToolIconAdmin = () => (
     <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
   </svg>
 );
+const ToolIconTrash = () => (
+  <svg className="tool-icon admin-trash-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <path d="M3 6h18" />
+    <path d="M8 6V4h8v2" />
+    <path d="M19 6l-1 14H6L5 6" />
+    <path d="M10 11v6M14 11v6" />
+  </svg>
+);
 const ToolIconEye = ({ off = false }) => (
   <svg className="box-list-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
     {off ? (
@@ -77,6 +90,19 @@ const ToolIconEye = ({ off = false }) => (
 
 const BOX_CORNERS = ['nw', 'ne', 'sw', 'se'];
 const EMPTY_USER_FORM = { username: '', password: '', role: 'annotator', supervisor_username: '' };
+const DEFAULT_EXPORT_OPTIONS = { includeImages: true, boxFilter: 'all' };
+const EMPTY_JOB_FILTERS = {
+  job_id: { enabled: false, query: '' },
+  assignee: { enabled: false, query: '' },
+  state: { enabled: false, query: '' },
+  action: { enabled: false, query: '' },
+};
+const JOB_FILTER_FIELDS = [
+  { key: 'job_id', label: 'Job ID' },
+  { key: 'assignee', label: 'Assignee' },
+  { key: 'state', label: 'State' },
+  { key: 'action', label: 'Action' },
+];
 const ROLE_RANK = { annotator: 1, reviewer: 2, admin: 3 };
 
 const filterEligibleSupervisors = (users, role, subjectUsername) =>
@@ -94,10 +120,17 @@ const CLASS_COLORS = [
   '#e879f9', '#2dd4bf', '#fca5a5', '#a3e635',
 ];
 
-const hashString = (str) => {
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
-  return hash;
+// Kích thước bbox tối thiểu theo pixel màn hình — zoom to thì min norm nhỏ hơn (vẽ box mảnh được).
+const MIN_BOX_SCREEN_PX = 4;
+const minBoxNorm = (rect) => {
+  const w = Math.max(rect?.width || 1, 1);
+  return Math.min(0.01, MIN_BOX_SCREEN_PX / w);
+};
+
+const filterClassNames = (names, query) => {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return names;
+  return names.filter((name) => name.toLowerCase().includes(q));
 };
 
 const hexToRgba = (hex, alpha) => {
@@ -143,6 +176,11 @@ function App() {
 
   // Annotation tools: 'bbox' | 'segment' | 'pan'
   const [activeTool, setActiveTool] = useState('pan');
+  const [drawBoxClass, setDrawBoxClass] = useState(DEFAULT_BOX_CLASS);
+  const [showBboxClassPicker, setShowBboxClassPicker] = useState(false);
+  const [newDrawClassDraft, setNewDrawClassDraft] = useState('');
+  const [showBoxClassPicker, setShowBoxClassPicker] = useState(false);
+  const [boxClassFilterDraft, setBoxClassFilterDraft] = useState('');
   const [segmentDraft, setSegmentDraft] = useState([]);
   const [segmentCursor, setSegmentCursor] = useState(null);
   const [panModifier, setPanModifier] = useState(false);
@@ -183,9 +221,12 @@ function App() {
   const [mountInfo, setMountInfo] = useState({ container_path: '/mydataset', host_path_hint: './mydataset', datasets: [] });
   const [userForm, setUserForm] = useState(EMPTY_USER_FORM);
   const [editingUsername, setEditingUsername] = useState(null);
-  const [exportIncludeImages, setExportIncludeImages] = useState(true);
-  const [jobExportImages, setJobExportImages] = useState({});
   const [selectedExportJobIds, setSelectedExportJobIds] = useState(() => new Set());
+  const [jobFilters, setJobFilters] = useState(EMPTY_JOB_FILTERS);
+  const [showJobFilterPanel, setShowJobFilterPanel] = useState(false);
+  const [jobFilterFocusKey, setJobFilterFocusKey] = useState(null);
+  const [exportModal, setExportModal] = useState(null);
+  const [exportOptions, setExportOptions] = useState(DEFAULT_EXPORT_OPTIONS);
   const [imageReady, setImageReady] = useState(false);
 
   // Drag, resize, and draw states
@@ -200,13 +241,17 @@ function App() {
   const captionRef = useRef(null);
   const boxCaptionRef = useRef(null);
   const boxOcrRef = useRef(null);
-  const boxClassRef = useRef(null);
+  const boxClassPickerInputRef = useRef(null);
+  const drawClassPickerInputRef = useRef(null);
   const initialAnnosRef = useRef(null);
+  const lastSavedAnnosRef = useRef('');
   const lastMousePosRef = useRef({ x: 0.5, y: 0.5 });
   const pendingSaveRef = useRef(null); // { timer, data } — debounce lưu text field để tránh race giữa các request
   const adminFormRef = useRef(null);
   const tokenRef = useRef(token);
   const refreshInFlightRef = useRef(null);
+  // taskId → Map(className → color) — màu cố định trong phạm vi 1 task (mọi job cùng task)
+  const taskClassColorMapsRef = useRef(new Map());
   const [adminListHeight, setAdminListHeight] = useState(null);
 
   useEffect(() => {
@@ -385,17 +430,52 @@ function App() {
 
   const taskLabel = (task) => `Task #${task.id}`;
 
-  // Màu của 1 class: ưu tiên vị trí của nó trong danh sách taskLabels (ổn định,
-  // dàn đều bảng màu), fallback về hash tên nếu class chưa kịp có trong danh sách.
+  const getTaskColorMap = (taskId) => {
+    if (!taskClassColorMapsRef.current.has(taskId)) {
+      taskClassColorMapsRef.current.set(taskId, new Map());
+    }
+    return taskClassColorMapsRef.current.get(taskId);
+  };
+
+  const seedTaskClassColors = (taskId, names) => {
+    if (!taskId) return;
+    const map = getTaskColorMap(taskId);
+    [...names]
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b))
+      .forEach((name) => {
+        if (!map.has(name)) {
+          map.set(name, CLASS_COLORS[map.size % CLASS_COLORS.length]);
+        }
+      });
+  };
+
+  // Màu cố định theo task: gán lần đầu khi class xuất hiện, dùng chung mọi job trong task.
   const classColor = (name) => {
-    if (!name) return null;
-    const idx = taskLabels.findIndex((l) => l.name === name);
-    const colorIdx = idx >= 0 ? idx : hashString(name);
-    return CLASS_COLORS[colorIdx % CLASS_COLORS.length];
+    const taskId = jobDetail?.task?.id;
+    if (!name || !taskId) return null;
+    const map = getTaskColorMap(taskId);
+    if (!map.has(name)) {
+      map.set(name, CLASS_COLORS[map.size % CLASS_COLORS.length]);
+    }
+    return map.get(name);
+  };
+
+  // Kích thước UI (viền box, point, handle) không đổi trên màn hình khi zoom ảnh.
+  const uiScale = (px) => px / zoom;
+
+  const resetCanvasView = () => {
+    setZoom(1);
+    setPanOffset({ x: 0, y: 0 });
   };
 
   useEffect(() => {
     if (!token || !selectedJobId) return;
+    setDrawBoxClass(DEFAULT_BOX_CLASS);
+    setShowBboxClassPicker(false);
+    setShowBoxClassPicker(false);
+    setNewDrawClassDraft('');
+    setBoxClassFilterDraft('');
     const jobIdToOpen = selectedJobId;
     (async () => {
       // Luôn thử giành lock, nhưng KHÔNG chặn việc mở Job để xem nếu bị người
@@ -417,24 +497,39 @@ function App() {
       try {
         const detail = await fetchJson(`${API_BASE}/api/jobs/${jobIdToOpen}?token=${tokenRef.current}`);
         setJobDetail(detail);
-        let loadedAnnotations = detail.annotations || [];
+        const serverAnnotations = detail.annotations || [];
+        let loadedAnnotations = serverAnnotations;
+        const serverSig = annosSignature(serverAnnotations);
         const draftRaw = localStorage.getItem(draftStorageKey(jobIdToOpen));
         if (draftRaw) {
           try {
             const draft = JSON.parse(draftRaw);
             if (draft.annotations?.length) {
-              const restore = window.confirm('Có bản nháp chưa lưu từ phiên trước. Khôi phục bản nháp?');
-              if (restore) {
-                loadedAnnotations = draft.annotations;
-                showToast('Đã khôi phục bản nháp — nhấn Ctrl+S để lưu lên server');
-              } else {
+              const draftSig = annosSignature(draft.annotations);
+              if (draftSig === serverSig) {
                 clearDraft(jobIdToOpen);
+              } else {
+                const restore = window.confirm('Có bản nháp chưa lưu từ phiên trước. Khôi phục bản nháp?');
+                if (restore) {
+                  loadedAnnotations = draft.annotations;
+                  showToast('Đã khôi phục bản nháp — nhấn Ctrl+S để lưu lên server');
+                } else {
+                  clearDraft(jobIdToOpen);
+                }
               }
             }
           } catch (e) {
             console.error('Draft restore failed:', e);
           }
         }
+        lastSavedAnnosRef.current = serverSig;
+        const classNames = new Set();
+        loadedAnnotations.forEach((item) => {
+          (item.bboxes || []).forEach((b) => {
+            if (b.class) classNames.add(b.class);
+          });
+        });
+        seedTaskClassColors(detail.task?.id, classNames);
         setAnnotations(loadedAnnotations);
         setCurrentIndex(0);
         setSelectedBoxId(null);
@@ -455,8 +550,10 @@ function App() {
         showToast(err.message);
       }
     })();
+    // Chỉ reload job khi đổi job hoặc user chủ động refresh — KHÔNG phụ thuộc token
+    // (session refresh 15 phút trước đây gây reload toàn màn hình + reset zoom/ảnh).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedJobId, token, jobLoadNonce]);
+  }, [selectedJobId, jobLoadNonce]);
 
   // Tự nhả lock khi người dùng đóng tab/tắt trình duyệt (không chỉ khi bấm nút
   // "← Dashboard"). beforeunload không đợi được fetch async nên phải dùng
@@ -482,11 +579,21 @@ function App() {
 
   useEffect(() => {
     if (!token || !jobDetail?.task?.id) return;
-    fetchJson(`${API_BASE}/api/tasks/${jobDetail.task.id}/labels?token=${token}`)
+    fetchJson(`${API_BASE}/api/tasks/${jobDetail.task.id}/labels?token=${tokenRef.current}`)
       .then(setTaskLabels)
       .catch(() => setTaskLabels([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobDetail?.task?.id, token, jobLoadNonce]);
+  }, [jobDetail?.task?.id, jobLoadNonce]);
+
+  // Bổ sung màu cho label mới từ task (không ghi đè class đã có trong task).
+  useEffect(() => {
+    const taskId = jobDetail?.task?.id;
+    if (!taskId || !taskLabels.length) return;
+    seedTaskClassColors(
+      taskId,
+      taskLabels.map((label) => label.name),
+    );
+  }, [jobDetail?.task?.id, taskLabels]);
 
   useEffect(() => {
     if (currentImage) {
@@ -519,6 +626,15 @@ function App() {
         body: JSON.stringify(nextAnnotations),
       });
       clearDraft(selectedJobId);
+      lastSavedAnnosRef.current = annosSignature(nextAnnotations);
+      setJobs((prev) => prev.map((j) => (
+        j.id === selectedJobId ? { ...j, action: 'In Progress', last_update: new Date().toISOString() } : j
+      )));
+      setJobDetail((prev) => (
+        prev?.job?.id === selectedJobId
+          ? { ...prev, job: { ...prev.job, action: 'In Progress', last_update: new Date().toISOString() } }
+          : prev
+      ));
       return true;
     } catch (err) {
       if (tokenRef.current) {
@@ -563,6 +679,11 @@ function App() {
   useEffect(() => {
     if (!selectedJobId || !annotations.length || view !== 'annotate') return undefined;
     const timer = setTimeout(() => {
+      const sig = annosSignature(annotations);
+      if (sig === lastSavedAnnosRef.current) {
+        clearDraft(selectedJobId);
+        return;
+      }
       persistDraft(selectedJobId, annotations);
     }, 2000);
     return () => clearTimeout(timer);
@@ -723,6 +844,11 @@ function App() {
     setSelectedJobId(null);
     setJobDetail(null);
     setAnnotations([]);
+    setDrawBoxClass(DEFAULT_BOX_CLASS);
+    setShowBboxClassPicker(false);
+    setShowBoxClassPicker(false);
+    setNewDrawClassDraft('');
+    setBoxClassFilterDraft('');
     setView(user?.role === 'admin' ? 'task-detail' : 'dashboard');
     await refreshData();
   };
@@ -730,11 +856,11 @@ function App() {
   const handleUpdateAssignee = async (jobId, assigneeUsername) => {
     if (!assigneeUsername) return;
     try {
-      await fetchJson(`${API_BASE}/api/jobs/${jobId}?token=${token}`, {
+      const updated = await fetchJson(`${API_BASE}/api/jobs/${jobId}?token=${token}`, {
         method: 'PATCH',
         body: JSON.stringify({ assignee_username: assigneeUsername }),
       });
-      await refreshData();
+      setJobs((prev) => prev.map((j) => (j.id === jobId ? updated : j)));
       showToast(`Job #${jobId} assigned to ${assigneeUsername}`);
     } catch (err) {
       showToast(err.message);
@@ -743,6 +869,11 @@ function App() {
 
   const openJob = (jobId, taskId) => {
     if (taskId) setSelectedTaskId(taskId);
+    setDrawBoxClass(DEFAULT_BOX_CLASS);
+    setShowBboxClassPicker(false);
+    setShowBoxClassPicker(false);
+    setNewDrawClassDraft('');
+    setBoxClassFilterDraft('');
     setSelectedJobId(jobId);
     setJobLoadNonce((n) => n + 1);
     setView('annotate');
@@ -820,15 +951,38 @@ function App() {
     commitChange(next, showAll ? 'All boxes shown' : 'All boxes hidden');
   };
 
-  const exportUrl = (kind, id, includeImages = exportIncludeImages) => {
+  const buildExportUrl = (scope, options, jobId = null) => {
     const params = new URLSearchParams({
       token,
-      include_images: includeImages ? 'true' : 'false',
+      include_images: options.includeImages ? 'true' : 'false',
     });
-    return `${API_BASE}/api/${kind}/${id}/export?${params.toString()}`;
+    if (options.boxFilter === 'visible') params.set('visible_only', 'true');
+    if (options.boxFilter === 'invisible') params.set('invisible_only', 'true');
+
+    if (scope === 'task') {
+      return `${API_BASE}/api/tasks/${selectedTaskId}/export?${params.toString()}`;
+    }
+    if (scope === 'jobs') {
+      params.set('job_ids', [...selectedExportJobIds].join(','));
+      return `${API_BASE}/api/tasks/${selectedTaskId}/export-jobs?${params.toString()}`;
+    }
+    return `${API_BASE}/api/jobs/${jobId}/export?${params.toString()}`;
   };
 
-  const jobIncludesImages = (jobId) => jobExportImages[jobId] !== false;
+  const openExportModal = (scope, jobId = null) => {
+    setExportOptions(DEFAULT_EXPORT_OPTIONS);
+    setExportModal({ scope, jobId });
+  };
+
+  const closeExportModal = () => setExportModal(null);
+
+  const confirmExport = () => {
+    if (!exportModal) return;
+    const { scope, jobId } = exportModal;
+    if (scope === 'jobs' && selectedExportJobIds.size === 0) return;
+    window.open(buildExportUrl(scope, exportOptions, jobId));
+    closeExportModal();
+  };
 
   const toggleExportJobPick = (jobId) => {
     setSelectedExportJobIds((prev) => {
@@ -839,22 +993,100 @@ function App() {
     });
   };
 
-  const exportSelectedJobsUrl = () => {
-    const params = new URLSearchParams({
-      token,
-      job_ids: [...selectedExportJobIds].join(','),
-      include_images: 'true',
-    });
-    return `${API_BASE}/api/tasks/${selectedTaskId}/export-jobs?${params.toString()}`;
-  };
-
   const selectedTaskJobs = useMemo(
-    () => (selectedTaskId ? jobs.filter((j) => j.task_id === selectedTaskId) : []),
+    () => (selectedTaskId
+      ? jobs.filter((j) => j.task_id === selectedTaskId).sort((a, b) => a.id - b.id)
+      : []),
     [jobs, selectedTaskId]
   );
 
+  const jobFilterOptions = useMemo(() => ({
+    job_id: [...new Set(selectedTaskJobs.map((j) => String(j.id)))].sort((a, b) => Number(a) - Number(b)),
+    state: [...new Set(selectedTaskJobs.map((j) => j.state))].sort(),
+    action: [...new Set(selectedTaskJobs.map((j) => j.action))].sort(),
+    assignee: [...new Set(selectedTaskJobs.map((j) => j.assignee_username || '—'))].sort(),
+  }), [selectedTaskJobs]);
+
+  const jobMatchesFilterField = (job, field, query) => {
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    if (field === 'job_id') return String(job.id).includes(q);
+    if (field === 'assignee') {
+      const val = job.assignee_username || '';
+      const display = val || '—';
+      return val.toLowerCase().includes(q) || display.toLowerCase().includes(q);
+    }
+    if (field === 'state') return job.state.toLowerCase().includes(q);
+    if (field === 'action') return job.action.toLowerCase().includes(q);
+    return true;
+  };
+
+  const filteredTaskJobs = useMemo(() => selectedTaskJobs.filter((job) => (
+    JOB_FILTER_FIELDS.every(({ key }) => {
+      const filter = jobFilters[key];
+      if (!filter.enabled || !filter.query.trim()) return true;
+      return jobMatchesFilterField(job, key, filter.query);
+    })
+  )), [selectedTaskJobs, jobFilters]);
+
+  const getJobFilterSuggestions = (key, query) => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const pool = jobFilterOptions[key] || [];
+    return pool.filter((value) => value.toLowerCase().includes(q)).slice(0, 8);
+  };
+
+  const toggleJobFilterKey = (key) => {
+    setJobFilters((prev) => {
+      const nextEnabled = !prev[key].enabled;
+      return {
+        ...prev,
+        [key]: { enabled: nextEnabled, query: nextEnabled ? prev[key].query : '' },
+      };
+    });
+  };
+
+  const setJobFilterQuery = (key, query) => {
+    setJobFilters((prev) => ({ ...prev, [key]: { ...prev[key], query } }));
+  };
+
+  const applyJobFilterSuggestion = (key, value) => {
+    setJobFilters((prev) => ({ ...prev, [key]: { enabled: true, query: value } }));
+    setJobFilterFocusKey(null);
+  };
+
+  const clearJobFilters = () => {
+    setJobFilters(EMPTY_JOB_FILTERS);
+  };
+
+  const hasActiveJobFilters = JOB_FILTER_FIELDS.some(
+    ({ key }) => jobFilters[key].enabled && jobFilters[key].query.trim()
+  );
+
+  const allExportJobsSelected = useMemo(
+    () => filteredTaskJobs.length > 0 && filteredTaskJobs.every((j) => selectedExportJobIds.has(j.id)),
+    [filteredTaskJobs, selectedExportJobIds]
+  );
+
+  const toggleExportAllJobs = () => {
+    const targetIds = filteredTaskJobs.map((j) => j.id);
+    const allSelected = targetIds.length > 0 && targetIds.every((id) => selectedExportJobIds.has(id));
+    setSelectedExportJobIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        targetIds.forEach((id) => next.delete(id));
+      } else {
+        targetIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
   useEffect(() => {
     setSelectedExportJobIds(new Set());
+    setJobFilters(EMPTY_JOB_FILTERS);
+    setShowJobFilterPanel(false);
+    setJobFilterFocusKey(null);
   }, [selectedTaskId]);
 
   useEffect(() => {
@@ -980,7 +1212,11 @@ function App() {
       showToast('Chọn một Bbox trước khi dùng phím tắt này');
       return;
     }
-    const refs = { ocr: boxOcrRef, caption: boxCaptionRef, class: boxClassRef };
+    if (field === 'class') {
+      openBoxClassPicker();
+      return;
+    }
+    const refs = { ocr: boxOcrRef, caption: boxCaptionRef };
     setTimeout(() => {
       refs[field]?.current?.focus();
       refs[field]?.current?.select?.();
@@ -1068,7 +1304,14 @@ function App() {
   // qua backend để gộp đúng vào label đã tồn tại trong Task (nếu case khác nhau).
   const applyDefaultClassToBox = async (boxId, rawValue) => {
     const canonical = await resolveLabelName(rawValue);
-    if (!canonical || canonical === rawValue) return;
+    if (!canonical) return;
+    if (canonical === rawValue) {
+      setAnnotations((prev) => prev.map((item) => ({
+        ...item,
+        bboxes: (item.bboxes || []).map((b) => (b.id === boxId ? { ...b, class: canonical } : b)),
+      })));
+      return;
+    }
     const next = annotations.map((item) => ({
       ...item,
       bboxes: (item.bboxes || []).map((b) => (b.id === boxId ? { ...b, class: canonical } : b)),
@@ -1076,6 +1319,236 @@ function App() {
     setAnnotations(next);
     saveAnnotations(next);
   };
+
+  const drawClassOptions = useMemo(() => {
+    const names = new Set([DEFAULT_BOX_CLASS, drawBoxClass, ...taskLabels.map((l) => l.name)]);
+    return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  }, [taskLabels, drawBoxClass]);
+
+  const filteredDrawClassOptions = useMemo(
+    () => filterClassNames(drawClassOptions, newDrawClassDraft),
+    [drawClassOptions, newDrawClassDraft],
+  );
+
+  const boxClassOptions = useMemo(() => {
+    const names = new Set([DEFAULT_BOX_CLASS, boxClassDraft, ...taskLabels.map((l) => l.name)]);
+    const selected = currentImage?.bboxes?.find((b) => b.id === selectedBoxId);
+    if (selected?.class) names.add(selected.class);
+    return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  }, [taskLabels, boxClassDraft, currentImage, selectedBoxId]);
+
+  const filteredBoxClassOptions = useMemo(
+    () => filterClassNames(boxClassOptions, boxClassFilterDraft),
+    [boxClassOptions, boxClassFilterDraft],
+  );
+
+  const taskLabelNameSet = useMemo(
+    () => new Set(taskLabels.map((l) => l.name)),
+    [taskLabels],
+  );
+
+  const formatLabelUsageAlert = (labelName, usages) => {
+    const lines = usages.map(
+      (u) => `• Task #${u.task_id} (${u.task_name}): Job ${u.job_id} — ${u.filename}`,
+    );
+    const extra = usages.length > 30 ? `\n\n… và ${usages.length - 30} ảnh khác` : '';
+    const shown = lines.slice(0, 30).join('\n');
+    return `Không thể xóa nhãn "${labelName}" vì đang được dùng:\n\n${shown}${extra}`;
+  };
+
+  const deleteTaskLabel = async (labelName) => {
+    const taskId = jobDetail?.task?.id;
+    if (!taskId || !labelName || !taskLabelNameSet.has(labelName)) return;
+
+    const normalized = labelName.toLowerCase();
+    const localUsages = [];
+    annotations.forEach((item) => {
+      const filename = filenameFromPath(item.path || item.filename) || '?';
+      const hasLabel = (item.bboxes || []).some(
+        (b) => (b.class || '').trim().toLowerCase() === normalized,
+      );
+      if (hasLabel) {
+        localUsages.push({
+          filename,
+          job_id: selectedJobId,
+          task_id: taskId,
+          task_name: jobDetail?.task?.name || `Task #${taskId}`,
+        });
+      }
+    });
+    if (localUsages.length) {
+      window.alert(formatLabelUsageAlert(labelName, localUsages));
+      return;
+    }
+
+    if (!window.confirm(`Xóa nhãn "${labelName}" khỏi task?`)) return;
+
+    try {
+      const requestUrl = applyTokenToUrl(
+        `${API_BASE}/api/tasks/${taskId}/labels?name=${encodeURIComponent(labelName)}&token=${tokenRef.current}`,
+        tokenRef.current,
+      );
+      const res = await fetch(requestUrl, {
+        method: 'DELETE',
+        headers: tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {},
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : {};
+
+      if (res.status === 409 && data.detail?.usages?.length) {
+        window.alert(formatLabelUsageAlert(labelName, data.detail.usages));
+        return;
+      }
+      if (!res.ok) throw new Error(parseErrorDetail(data));
+
+      setTaskLabels((prev) => prev.filter((l) => l.name !== labelName));
+      if (drawBoxClass === labelName) setDrawBoxClass(DEFAULT_BOX_CLASS);
+      if (boxClassDraft === labelName) setBoxClassDraft(DEFAULT_BOX_CLASS);
+      showToast(`Đã xóa nhãn ${labelName}`);
+    } catch (err) {
+      showToast('Không xóa được nhãn: ' + err.message);
+    }
+  };
+
+  const renderClassPickerPopover = ({
+    title,
+    options,
+    activeName,
+    draft,
+    onDraftChange,
+    onSelect,
+    onCreate,
+    inputRef,
+    popoverClassName = '',
+    createPlaceholder = 'Tìm hoặc tạo class...',
+  }) => (
+    <div
+      className={`bbox-class-popover ${popoverClassName}`.trim()}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div className="bbox-class-popover-title">{title}</div>
+      <div className="bbox-class-list">
+        {options.length === 0 && draft.trim() && (
+          <span className="bbox-class-empty">Không có class khớp</span>
+        )}
+        {options.map((name) => (
+          <button
+            key={name}
+            type="button"
+            className={`bbox-class-option${activeName === name ? ' active' : ''}`}
+            onClick={() => onSelect(name)}
+          >
+            <span
+              className="bbox-class-dot"
+              style={{ background: classColor(name) || 'var(--text-muted)' }}
+            />
+            <span className="bbox-class-name">{name}</span>
+          </button>
+        ))}
+      </div>
+      <div className="bbox-class-create">
+        <input
+          ref={inputRef}
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onCreate();
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+          placeholder={createPlaceholder}
+          autoComplete="off"
+        />
+        <button type="button" className="topbar-btn" onClick={onCreate}>
+          Tạo
+        </button>
+      </div>
+    </div>
+  );
+
+  const handleBboxToolContextMenu = (event) => {
+    event.preventDefault();
+    if (!canEdit) return;
+    setShowBoxClassPicker(false);
+    setShowBboxClassPicker((open) => {
+      const next = !open;
+      if (next) {
+        setNewDrawClassDraft('');
+        setTimeout(() => drawClassPickerInputRef.current?.focus(), 30);
+      }
+      return next;
+    });
+  };
+
+  const selectDrawBoxClass = (name) => {
+    setDrawBoxClass(name);
+    setShowBboxClassPicker(false);
+    setNewDrawClassDraft('');
+    showToast(`Class vẽ mặc định: ${name}`);
+  };
+
+  const createDrawBoxClass = async () => {
+    const canonical = await resolveLabelName(newDrawClassDraft);
+    if (!canonical) return;
+    setDrawBoxClass(canonical);
+    setShowBboxClassPicker(false);
+    setNewDrawClassDraft('');
+    showToast(`Class vẽ mặc định: ${canonical}`);
+  };
+
+  const openBoxClassPicker = () => {
+    if (!selectedBoxId) {
+      showToast('Chọn một Bbox trước khi đổi class');
+      return;
+    }
+    setShowBboxClassPicker(false);
+    setContextMenu(null);
+    setBoxClassFilterDraft(boxClassDraft || '');
+    setShowBoxClassPicker(true);
+    setTimeout(() => boxClassPickerInputRef.current?.focus(), 30);
+  };
+
+  const selectBoxClass = async (name) => {
+    setBoxClassDraft(name);
+    setShowBoxClassPicker(false);
+    setBoxClassFilterDraft('');
+    await commitSelectedBoxClass(name);
+  };
+
+  const createBoxClass = async () => {
+    const canonical = await resolveLabelName(boxClassFilterDraft);
+    if (!canonical) return;
+    setBoxClassDraft(canonical);
+    setShowBoxClassPicker(false);
+    setBoxClassFilterDraft('');
+    await commitSelectedBoxClass(canonical);
+  };
+
+  useEffect(() => {
+    if (!showBboxClassPicker) return undefined;
+    const closePicker = (event) => {
+      if (event.target.closest('.bbox-class-popover') || event.target.closest('.bbox-tool-anchor')) return;
+      setShowBboxClassPicker(false);
+    };
+    window.addEventListener('mousedown', closePicker);
+    return () => window.removeEventListener('mousedown', closePicker);
+  }, [showBboxClassPicker]);
+
+  useEffect(() => {
+    if (!showBoxClassPicker) return undefined;
+    const closePicker = (event) => {
+      if (event.target.closest('.bbox-class-popover') || event.target.closest('.box-class-anchor')) return;
+      setShowBoxClassPicker(false);
+      setBoxClassFilterDraft('');
+    };
+    window.addEventListener('mousedown', closePicker);
+    return () => window.removeEventListener('mousedown', closePicker);
+  }, [showBoxClassPicker]);
 
   // Class được chuẩn hóa qua backend (mục 8, 12 offer.md) khi commit (blur/Enter).
   const commitSelectedBoxClass = async (rawValue) => {
@@ -1227,8 +1700,8 @@ function App() {
       id: Date.now(),
       x: minX,
       y: minY,
-      w: Math.max(0.005, maxX - minX),
-      h: Math.max(0.005, maxY - minY),
+      w: Math.max(minBoxNorm(getImageLayoutRect()), maxX - minX),
+      h: Math.max(minBoxNorm(getImageLayoutRect()), maxY - minY),
       caption: '',
       ocr: '',
       class: DEFAULT_BOX_CLASS,
@@ -1366,6 +1839,16 @@ function App() {
           break;
         case 'escape':
           event.preventDefault();
+          if (showBoxClassPicker) {
+            setShowBoxClassPicker(false);
+            setBoxClassFilterDraft('');
+            break;
+          }
+          if (showBboxClassPicker) {
+            setShowBboxClassPicker(false);
+            setNewDrawClassDraft('');
+            break;
+          }
           if (segmentDraft.length > 0) {
             setSegmentDraft([]);
           } else {
@@ -1380,7 +1863,7 @@ function App() {
 
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [annotations, currentImage, history, redoHistory, selectedBoxId, activeTool, segmentDraft, canEdit, jobLock]);
+  }, [annotations, currentImage, history, redoHistory, selectedBoxId, activeTool, segmentDraft, canEdit, jobLock, showBoxClassPicker, showBboxClassPicker]);
 
   // Theo dõi kích thước thật của .canvas-stage (đổi khi resize cửa sổ, thu/mở
   // sidebar, v.v.) để tính lại kích thước hiển thị ảnh mỗi khi khung chứa đổi.
@@ -1485,6 +1968,11 @@ function App() {
     window.addEventListener('mousedown', handleGlobalMouseDown);
     return () => window.removeEventListener('mousedown', handleGlobalMouseDown);
   }, []);
+
+  const handleImageContainerDoubleClick = (e) => {
+    e.preventDefault();
+    resetCanvasView();
+  };
 
   // Drag and Resize handlers for Canvas boxes
   const beginBoxDrag = (e, target, action, rect, corner = 'se') => {
@@ -1649,6 +2137,7 @@ function App() {
       const handleMouseMove = (e) => {
         const dx = (e.clientX - dragState.startX) / dragState.imgWidth;
         const dy = (e.clientY - dragState.startY) / dragState.imgHeight;
+        const minNorm = minBoxNorm({ width: dragState.imgWidth, height: dragState.imgHeight });
 
         const next = annotations.map((item) => {
           if (item.id !== currentImage.id) return item;
@@ -1674,23 +2163,23 @@ function App() {
                 let w = dragState.boxW;
                 let h = dragState.boxH;
                 if (corner === 'se') {
-                  w = Math.max(0.01, Math.min(1 - x, dragState.boxW + dx));
-                  h = Math.max(0.01, Math.min(1 - y, dragState.boxH + dy));
+                  w = Math.max(minNorm, Math.min(1 - x, dragState.boxW + dx));
+                  h = Math.max(minNorm, Math.min(1 - y, dragState.boxH + dy));
                 } else if (corner === 'sw') {
-                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - 0.01, dragState.boxX + dx));
+                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - minNorm, dragState.boxX + dx));
                   w = dragState.boxX + dragState.boxW - newX;
                   x = newX;
-                  h = Math.max(0.01, Math.min(1 - y, dragState.boxH + dy));
+                  h = Math.max(minNorm, Math.min(1 - y, dragState.boxH + dy));
                 } else if (corner === 'ne') {
-                  w = Math.max(0.01, Math.min(1 - x, dragState.boxW + dx));
-                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - 0.01, dragState.boxY + dy));
+                  w = Math.max(minNorm, Math.min(1 - x, dragState.boxW + dx));
+                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - minNorm, dragState.boxY + dy));
                   h = dragState.boxY + dragState.boxH - newY;
                   y = newY;
                 } else if (corner === 'nw') {
-                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - 0.01, dragState.boxX + dx));
+                  const newX = Math.max(0, Math.min(dragState.boxX + dragState.boxW - minNorm, dragState.boxX + dx));
                   w = dragState.boxX + dragState.boxW - newX;
                   x = newX;
-                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - 0.01, dragState.boxY + dy));
+                  const newY = Math.max(0, Math.min(dragState.boxY + dragState.boxH - minNorm, dragState.boxY + dy));
                   h = dragState.boxY + dragState.boxH - newY;
                   y = newY;
                 }
@@ -1734,7 +2223,8 @@ function App() {
       };
 
       const handleMouseUp = () => {
-        if (tempBox && tempBox.w > 0.01 && tempBox.h > 0.01) {
+        const minNorm = minBoxNorm(drawState.rect);
+        if (tempBox && tempBox.w > minNorm && tempBox.h > minNorm) {
           const newBox = {
             id: Date.now(),
             x: tempBox.x,
@@ -1743,7 +2233,7 @@ function App() {
             h: tempBox.h,
             caption: '',
             ocr: '',
-            class: DEFAULT_BOX_CLASS,
+            class: drawBoxClass,
             segment: [],
           };
           const next = annotations.map((item) =>
@@ -1751,7 +2241,7 @@ function App() {
           );
           setSelectedBoxId(newBox.id);
           commitChange(next, 'Bbox created');
-          applyDefaultClassToBox(newBox.id, DEFAULT_BOX_CLASS);
+          applyDefaultClassToBox(newBox.id, drawBoxClass);
         }
         setDrawState(null);
         setTempBox(null);
@@ -1804,6 +2294,71 @@ function App() {
       </button>
     </div>
   );
+
+  const renderExportModal = () => {
+    if (!exportModal) return null;
+    const { scope, jobId } = exportModal;
+    const title = scope === 'task'
+      ? `Export ${selectedTask ? taskLabel(selectedTask) : 'Task'}`
+      : scope === 'jobs'
+        ? `Export ${selectedExportJobIds.size} job${selectedExportJobIds.size !== 1 ? 's' : ''}`
+        : `Export Job #${jobId}`;
+
+    return (
+      <div className="admin-overlay" onClick={closeExportModal}>
+        <div className="admin-modal export-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="admin-modal-header">
+            <h2>{title}</h2>
+            <button type="button" className="admin-close" onClick={closeExportModal}>×</button>
+          </div>
+          <div className="admin-body export-modal-body">
+            <label className="export-modal-option">
+              <input
+                type="checkbox"
+                checked={exportOptions.includeImages}
+                onChange={(e) => setExportOptions((prev) => ({ ...prev, includeImages: e.target.checked }))}
+              />
+              <span>Kèm ảnh</span>
+            </label>
+            <div className="export-modal-group">
+              <div className="export-modal-group-title">Box export</div>
+              <label className="export-modal-option">
+                <input
+                  type="radio"
+                  name="boxFilter"
+                  checked={exportOptions.boxFilter === 'all'}
+                  onChange={() => setExportOptions((prev) => ({ ...prev, boxFilter: 'all' }))}
+                />
+                <span>Tất cả box</span>
+              </label>
+              <label className="export-modal-option">
+                <input
+                  type="radio"
+                  name="boxFilter"
+                  checked={exportOptions.boxFilter === 'visible'}
+                  onChange={() => setExportOptions((prev) => ({ ...prev, boxFilter: 'visible' }))}
+                />
+                <span>Chỉ box visible</span>
+              </label>
+              <label className="export-modal-option">
+                <input
+                  type="radio"
+                  name="boxFilter"
+                  checked={exportOptions.boxFilter === 'invisible'}
+                  onChange={() => setExportOptions((prev) => ({ ...prev, boxFilter: 'invisible' }))}
+                />
+                <span>Chỉ box invisible</span>
+              </label>
+            </div>
+            <div className="export-modal-actions">
+              <button type="button" className="topbar-btn" onClick={closeExportModal}>Hủy</button>
+              <button type="button" className="topbar-btn success" onClick={confirmExport}>Export</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const renderAdminModal = () => (
     showAdminModal ? (
@@ -1885,7 +2440,7 @@ function App() {
                       title={u.username === user?.username ? 'Không thể xóa chính mình' : 'Xóa user'}
                       onClick={(e) => handleDeleteUser(u.username, e)}
                     >
-                      Xóa
+                      <ToolIconTrash />
                     </button>
                   </div>
                 ))}
@@ -1974,23 +2529,20 @@ function App() {
             {view === 'task-detail' && selectedTask && (
               <div className="topbar-right export-controls">
                 <button
-                  className="topbar-btn"
+                  type="button"
+                  className="topbar-btn import-btn"
                   disabled={isImportingLabels}
                   onClick={() => setShowImportLabelsForm((v) => !v)}
                 >
-                  {showImportLabelsForm ? 'Đóng form' : 'Import Labels'}
+                  Import
                 </button>
-                <button className="topbar-btn" onClick={() => window.open(exportUrl('tasks', selectedTask.id))}>
-                  Export Task
+                <button
+                  type="button"
+                  className="topbar-btn success"
+                  onClick={() => openExportModal('task')}
+                >
+                  Export
                 </button>
-                <label className="export-images-toggle" title="Kèm ảnh khi export task">
-                  <input
-                    type="checkbox"
-                    checked={exportIncludeImages}
-                    onChange={(e) => setExportIncludeImages(e.target.checked)}
-                  />
-                  {exportIncludeImages && <span>Có ảnh</span>}
-                </label>
                 <button className="topbar-btn danger" onClick={handleDeleteTask}>Delete Task</button>
               </div>
             )}
@@ -2142,18 +2694,96 @@ function App() {
 
                 <div className="dashboard-section-header">
                   <h3>Jobs trong {taskLabel(selectedTask)}</h3>
-                  <button
-                    type="button"
-                    className="topbar-btn primary"
-                    disabled={selectedExportJobIds.size === 0}
-                    onClick={() => window.open(exportSelectedJobsUrl())}
-                  >
-                    Export jobs
-                  </button>
                 </div>
 
                 {selectedTaskJobs.length ? (
-                  <div className="jobs-table-wrap">
+                  <>
+                    <div className="jobs-export-toolbar">
+                      <label className="jobs-export-pick-all" title="Chọn/bỏ chọn tất cả job trong task">
+                        <input
+                          type="checkbox"
+                          checked={allExportJobsSelected}
+                          onChange={toggleExportAllJobs}
+                          aria-label="Chọn tất cả job để export"
+                        />
+                        <span>
+                          Chọn tất cả ({selectedExportJobIds.size}/{filteredTaskJobs.length})
+                        </span>
+                      </label>
+                      <div className="jobs-export-actions">
+                        <div className="jobs-filter-anchor">
+                          <button
+                            type="button"
+                            className={`topbar-btn filter-btn${showJobFilterPanel || hasActiveJobFilters ? ' active' : ''}`}
+                            onClick={() => setShowJobFilterPanel((v) => !v)}
+                          >
+                            Filter
+                          </button>
+                          {showJobFilterPanel && (
+                            <div className="jobs-filter-popover">
+                              <div className="jobs-filter-keys">
+                                {JOB_FILTER_FIELDS.map(({ key, label }) => (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    className={`job-filter-key${jobFilters[key].enabled ? ' active' : ''}`}
+                                    onClick={() => toggleJobFilterKey(key)}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                              {JOB_FILTER_FIELDS.filter(({ key }) => jobFilters[key].enabled).map(({ key, label }) => (
+                                <div key={key} className="jobs-filter-field">
+                                  <label className="jobs-filter-field-label" htmlFor={`job-filter-${key}`}>{label}</label>
+                                  <div className="jobs-filter-input-wrap">
+                                    <input
+                                      id={`job-filter-${key}`}
+                                      value={jobFilters[key].query}
+                                      onChange={(e) => setJobFilterQuery(key, e.target.value)}
+                                      onFocus={() => setJobFilterFocusKey(key)}
+                                      onBlur={() => setTimeout(() => setJobFilterFocusKey((prev) => (prev === key ? null : prev)), 150)}
+                                      placeholder={label}
+                                      autoComplete="off"
+                                    />
+                                    {jobFilterFocusKey === key && getJobFilterSuggestions(key, jobFilters[key].query).length > 0 && (
+                                      <div className="jobs-filter-suggestions">
+                                        {getJobFilterSuggestions(key, jobFilters[key].query).map((suggestion) => (
+                                          <button
+                                            key={`${key}-${suggestion}`}
+                                            type="button"
+                                            onMouseDown={(e) => {
+                                              e.preventDefault();
+                                              applyJobFilterSuggestion(key, suggestion);
+                                            }}
+                                          >
+                                            {suggestion}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                              {hasActiveJobFilters && (
+                                <button type="button" className="topbar-btn jobs-filter-clear" onClick={clearJobFilters}>
+                                  Bỏ lọc
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className={`topbar-btn export-btn${selectedExportJobIds.size > 0 ? ' success' : ''}`}
+                          disabled={selectedExportJobIds.size === 0}
+                          onClick={() => openExportModal('jobs')}
+                        >
+                          Export
+                        </button>
+                      </div>
+                    </div>
+                    <div className="jobs-table-wrap">
                     <table className="jobs-table">
                       <thead>
                         <tr>
@@ -2168,7 +2798,7 @@ function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {selectedTaskJobs.map((job) => (
+                        {filteredTaskJobs.map((job) => (
                           <tr key={job.id}>
                             <td className="col-job-pick">
                               <input
@@ -2193,21 +2823,23 @@ function App() {
                             <td className="cell-muted">{formatDate(job.last_update)}</td>
                             <td className="cell-actions">
                               <button className="topbar-btn primary" onClick={() => openJob(job.id, job.task_id)}>Mở</button>
-                              <button className="topbar-btn" onClick={() => window.open(exportUrl('jobs', job.id, jobIncludesImages(job.id)))}>Export</button>
-                              <label className="export-images-toggle" title="Kèm ảnh khi export job này">
-                                <input
-                                  type="checkbox"
-                                  checked={jobIncludesImages(job.id)}
-                                  onChange={(e) => setJobExportImages((prev) => ({ ...prev, [job.id]: e.target.checked }))}
-                                />
-                                {jobIncludesImages(job.id) && <span>Có ảnh</span>}
-                              </label>
+                              <button
+                                type="button"
+                                className="topbar-btn success"
+                                onClick={() => openExportModal('job', job.id)}
+                              >
+                                Export
+                              </button>
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
+                  {!filteredTaskJobs.length && hasActiveJobFilters && (
+                    <div className="dashboard-note">Không có job nào khớp với bộ lọc hiện tại.</div>
+                  )}
+                  </>
                 ) : (
                   <div className="dashboard-note">Task này chưa có job.</div>
                 )}
@@ -2223,6 +2855,7 @@ function App() {
         </main>
 
         {renderAdminModal()}
+        {renderExportModal()}
       </div>
     );
   }
@@ -2340,6 +2973,7 @@ function App() {
                     key={job.id}
                     className={`sidebar-btn ${selectedJobId === job.id ? 'active' : ''}`}
                     onClick={() => {
+                      if (selectedJobId === job.id) return;
                       setSelectedJobId(job.id);
                       setJobLoadNonce((n) => n + 1);
                     }}
@@ -2357,6 +2991,7 @@ function App() {
                   key={job.id}
                   className={`sidebar-btn ${selectedJobId === job.id ? 'active' : ''}`}
                   onClick={() => {
+                    if (selectedJobId === job.id) return;
                     setSelectedTaskId(job.task_id);
                     setSelectedJobId(job.id);
                     setJobLoadNonce((n) => n + 1);
@@ -2463,6 +3098,7 @@ function App() {
                   onMouseDown={handleStageMouseDown}
                   onMouseMove={handleStageMouseMove}
                   onContextMenu={handleStageContextMenu}
+                  onDoubleClick={handleImageContainerDoubleClick}
                   style={{
                     cursor: drawState || activeTool === 'bbox'
                       ? 'crosshair'
@@ -2490,7 +3126,9 @@ function App() {
                   {imageReady && visibleBoxes.map((box) => {
                     const color = classColor(box.class);
                     const isSelected = selectedBoxId === box.id;
-                    const borderPx = (isSelected ? 2.625 : 1.75) / zoom;
+                    const borderPx = uiScale(isSelected ? BOX_BORDER_SELECTED_PX : BOX_BORDER_PX);
+                    const cornerPx = uiScale(BOX_CORNER_PX);
+                    const tagScale = uiScale(1);
                     return (
                       <div
                         key={box.id}
@@ -2500,7 +3138,14 @@ function App() {
                           top: `${box.y * 100}%`,
                           width: `${box.w * 100}%`,
                           height: `${box.h * 100}%`,
+                          borderStyle: 'solid',
+                          borderColor: color || 'var(--box-color, #38bdf8)',
                           borderWidth: `${borderPx}px`,
+                          ...(isSelected
+                            ? {
+                                boxShadow: `0 0 0 ${uiScale(1)}px rgba(255, 255, 255, 0.28), 0 0 ${uiScale(10)}px ${hexToRgba(color || '#38bdf8', 0.2)}`,
+                              }
+                            : {}),
                           ...(color
                             ? {
                                 '--box-color': color,
@@ -2515,23 +3160,45 @@ function App() {
                             : undefined
                         }
                         onContextMenu={(e) => handleBoxContextMenu(e, box)}
+                        onDoubleClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragState(null);
+                          resetCanvasView();
+                        }}
                       >
                         {box.class && (
-                          <span className="box-class-tag" style={color ? { background: color } : undefined}>
+                          <span
+                            className="box-class-tag"
+                            style={{
+                              ...(color ? { background: color } : {}),
+                              transform: `scale(${tagScale})`,
+                              transformOrigin: 'bottom left',
+                            }}
+                          >
                             {box.class}
                           </span>
                         )}
                         {(box.caption || box.ocr) && (
-                          <span className="box-caption">{box.caption || box.ocr}</span>
+                          <span
+                            className="box-caption"
+                            style={{
+                              transform: `scale(${tagScale})`,
+                              transformOrigin: 'top left',
+                            }}
+                          >
+                            {box.caption || box.ocr}
+                          </span>
                         )}
                         {isSelected && BOX_CORNERS.map((corner) => (
                           <div
                             key={corner}
                             className={`box-corner-handle box-corner-${corner}`}
                             style={{
-                              width: `${10 / zoom}px`,
-                              height: `${10 / zoom}px`,
+                              width: `${cornerPx}px`,
+                              height: `${cornerPx}px`,
                               background: color || '#f59e0b',
+                              boxShadow: `0 0 0 ${uiScale(1)}px rgba(255, 255, 255, 0.35)`,
                             }}
                             onMouseDown={(e) => handleBoxMouseDown(e, box, 'resize', corner)}
                           />
@@ -2569,8 +3236,8 @@ function App() {
                           style={{
                             left: `${p[0] * 100}%`,
                             top: `${p[1] * 100}%`,
-                            width: `${SEGMENT_POINT_PX / zoom}px`,
-                            height: `${SEGMENT_POINT_PX / zoom}px`,
+                            width: `${uiScale(SEGMENT_POINT_PX)}px`,
+                            height: `${uiScale(SEGMENT_POINT_PX)}px`,
                           }}
                         />
                       ))
@@ -2596,8 +3263,8 @@ function App() {
                       style={{
                         left: `${p.x * 100}%`,
                         top: `${p.y * 100}%`,
-                        width: `${SEGMENT_POINT_PX / zoom}px`,
-                        height: `${SEGMENT_POINT_PX / zoom}px`,
+                        width: `${uiScale(SEGMENT_POINT_PX)}px`,
+                        height: `${uiScale(SEGMENT_POINT_PX)}px`,
                       }}
                     />
                   ))}
@@ -2611,7 +3278,7 @@ function App() {
                         top: `${tempBox.y * 100}%`,
                         width: `${tempBox.w * 100}%`,
                         height: `${tempBox.h * 100}%`,
-                        border: '2px dashed #f59e0b',
+                        border: `${uiScale(2)}px dashed #f59e0b`,
                         background: 'rgba(245,158,11,0.06)',
                       }}
                     />
@@ -2709,7 +3376,17 @@ function App() {
                       className="class-chip"
                       style={{ '--chip-color': classColor(l.name) }}
                     >
-                      {l.name}
+                      <span className="class-chip-name">{l.name}</span>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="class-chip-delete"
+                          title={`Xóa nhãn ${l.name}`}
+                          onClick={() => deleteTaskLabel(l.name)}
+                        >
+                          ×
+                        </button>
+                      )}
                     </span>
                   ))}
                 </div>
@@ -2742,15 +3419,32 @@ function App() {
         {/* Footer Caption & Box Editor */}
         <footer className="caption-bar">
           <div className="tool-panel">
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'bbox' ? 'active' : ''}`}
-              title={canEdit ? 'Bbox (B)' : 'Chế độ chỉ xem'}
-              disabled={!canEdit}
-              onClick={() => { setActiveTool('bbox'); setSegmentDraft([]); }}
-            >
-              <ToolIconBbox /><span>Bbox</span>
-            </button>
+            <div className="bbox-tool-anchor">
+              <button
+                type="button"
+                className={`tool-btn ${activeTool === 'bbox' ? 'active' : ''}`}
+                title={canEdit ? `Bbox (B) — class: ${drawBoxClass}. Chuột phải để đổi class mặc định` : 'Chế độ chỉ xem'}
+                disabled={!canEdit}
+                onClick={() => { setActiveTool('bbox'); setSegmentDraft([]); }}
+                onContextMenu={handleBboxToolContextMenu}
+              >
+                <ToolIconBbox />
+                <span>Bbox</span>
+                {drawBoxClass !== DEFAULT_BOX_CLASS && (
+                  <span className="tool-btn-class-tag">{drawBoxClass}</span>
+                )}
+              </button>
+              {showBboxClassPicker && renderClassPickerPopover({
+                title: 'Class khi vẽ box',
+                options: filteredDrawClassOptions,
+                activeName: drawBoxClass,
+                draft: newDrawClassDraft,
+                onDraftChange: setNewDrawClassDraft,
+                onSelect: selectDrawBoxClass,
+                onCreate: createDrawBoxClass,
+                inputRef: drawClassPickerInputRef,
+              })}
+            </div>
             <button
               type="button"
               className={`tool-btn ${activeTool === 'segment' ? 'active' : ''}`}
@@ -2777,7 +3471,7 @@ function App() {
             >
               <ToolIconCaption /><span>Caption</span>
             </button>
-            <div className="tool-zoom">
+            <div className="tool-zoom" title="Double-click ảnh để về 100%">
               <span>{Math.round(zoom * 100)}%</span>
             </div>
           </div>
@@ -2815,29 +3509,38 @@ function App() {
               disabled={!selectedBoxId || !canEdit}
             />
           </div>
-          <div className="caption-group">
+          <div className="caption-group box-class-anchor">
             <span className="caption-label">Bbox Class (C)</span>
-            <input
-              ref={boxClassRef}
-              list="task-labels"
-              value={boxClassDraft}
-              onChange={(e) => setBoxClassDraft(e.target.value)}
-              onBlur={(e) => commitSelectedBoxClass(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  commitSelectedBoxClass(e.currentTarget.value);
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder={selectedBoxId ? 'Nhãn (class)...' : 'Chọn hoặc vẽ 1 Bbox'}
+            <button
+              type="button"
+              className="box-class-trigger"
+              onClick={openBoxClassPicker}
               disabled={!selectedBoxId || !canEdit}
-            />
-            <datalist id="task-labels">
-              {taskLabels.map((l) => (
-                <option key={l.name} value={l.name} />
-              ))}
-            </datalist>
+              title={selectedBoxId ? 'Chọn hoặc tạo class (C)' : 'Chọn hoặc vẽ 1 Bbox'}
+            >
+              {boxClassDraft ? (
+                <>
+                  <span
+                    className="bbox-class-dot"
+                    style={{ background: classColor(boxClassDraft) || 'var(--text-muted)' }}
+                  />
+                  <span className="box-class-trigger-name">{boxClassDraft}</span>
+                </>
+              ) : (
+                <span className="box-class-trigger-placeholder">Chọn class...</span>
+              )}
+            </button>
+            {showBoxClassPicker && renderClassPickerPopover({
+              title: 'Class của box',
+              options: filteredBoxClassOptions,
+              activeName: boxClassDraft,
+              draft: boxClassFilterDraft,
+              onDraftChange: setBoxClassFilterDraft,
+              onSelect: selectBoxClass,
+              onCreate: createBoxClass,
+              inputRef: boxClassPickerInputRef,
+              popoverClassName: 'bbox-class-popover--footer',
+            })}
           </div>
           <div className="caption-actions">
             {activeTool === 'segment' && segmentDraft.length > 0 && (
@@ -2862,11 +3565,12 @@ function App() {
         >
           <button onClick={() => { setContextMenu(null); focusBoxField('ocr'); }}>OCR <span>O</span></button>
           <button onClick={() => { setContextMenu(null); focusBoxField('caption'); }}>Caption <span>R</span></button>
-          <button onClick={() => { setContextMenu(null); focusBoxField('class'); }}>Class <span>C</span></button>
+          <button onClick={() => { setContextMenu(null); openBoxClassPicker(); }}>Class <span>C</span></button>
         </div>
       )}
 
       {renderAdminModal()}
+      {renderExportModal()}
 
       {/* Pop-up message/toast notifications */}
       {message && <div className="toast">{message}</div>}

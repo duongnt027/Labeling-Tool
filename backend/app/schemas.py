@@ -131,3 +131,10 @@ class LabelResolveRequest(BaseModel):
 
 class LabelResolveResponse(BaseModel):
     name: str
+
+
+class LabelUsageOut(BaseModel):
+    filename: str
+    job_id: int
+    task_id: int
+    task_name: str

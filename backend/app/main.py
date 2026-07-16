@@ -29,6 +29,7 @@ from .schemas import (
     LabelOut,
     LabelResolveRequest,
     LabelResolveResponse,
+    LabelUsageOut,
     MountDatasetOut,
     MountDatasetsResponse,
     TaskCreate,
@@ -211,13 +212,25 @@ def user_can_access_job(user: User, job: Job, db: Session) -> bool:
 # Lock của 1 Job tự hết hạn nếu người giữ không có hoạt động (mở/lưu) gì
 # trong khoảng thời gian này — tránh 1 Job bị khóa vĩnh viễn khi ai đó tắt
 # tab/mất mạng giữa chừng mà không gọi được /unlock.
-JOB_LOCK_TIMEOUT_MINUTES = 30
+JOB_LOCK_TIMEOUT_MINUTES = 60
 
 
 def is_lock_stale(job: Job) -> bool:
-    if not job.is_locked or not job.lock_acquired_at:
+    if not job.is_locked:
         return False
+    # Lock cũ không có timestamp — coi là hết hạn để không treo vĩnh viễn.
+    if not job.lock_acquired_at:
+        return True
     return datetime.utcnow() - job.lock_acquired_at > timedelta(minutes=JOB_LOCK_TIMEOUT_MINUTES)
+
+
+def maybe_clear_stale_lock(job: Job, db: Session) -> bool:
+    if not is_lock_stale(job):
+        return False
+    job.is_locked = False
+    job.locked_by = None
+    job.lock_acquired_at = None
+    return True
 
 
 def is_task_creator(user: User, job: Job, db: Session) -> bool:
@@ -338,6 +351,19 @@ def link_or_copy_tree(source: Path, dest: Path, use_symlink: bool):
         shutil.copytree(source, dest, dirs_exist_ok=True)
 
 
+def link_or_copy_file(source: Path, dest: Path, use_symlink: bool):
+    if dest.exists() or dest.is_symlink():
+        if dest.is_symlink():
+            dest.unlink()
+        elif dest.is_file():
+            dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if use_symlink:
+        dest.symlink_to(source.resolve())
+    else:
+        shutil.copy2(source, dest)
+
+
 def load_annotations(path: Path) -> list:
     """Đọc annos.json thô, không migrate field."""
     if not path.exists():
@@ -349,21 +375,56 @@ def load_annotations(path: Path) -> list:
         return []
 
 
-def looks_like_pixel_coords(box: dict) -> bool:
-    """App này LUÔN vẽ/lưu x/y/w/h/segment CHUẨN HÓA theo tỷ lệ ảnh (0..1,
-    resolution-independent — xem cách frontend tính (clientX-rect.left)/rect.width
-    khi vẽ). Nhưng dataset/label import từ tool khác thường xuất bbox theo pixel
-    tuyệt đối (vd x=120, w=340...). Nếu không phát hiện & quy đổi, box sẽ hiển
-    thị lệch vị trí và bị "co lại" như đang fit với ảnh nhỏ hơn ảnh gốc.
+def _numeric_bbox_values(box: dict) -> list[float]:
+    values: list[float] = []
+    for key in ("x", "y", "w", "h"):
+        v = box.get(key, 0)
+        if isinstance(v, (int, float)):
+            values.append(float(v))
+    return values
 
-    Heuristic: bất kỳ giá trị x/y/w/h hoặc điểm segment nào > 1 (chấp nhận sai
-    số float nhỏ) thì coi là pixel — vì tọa độ chuẩn hóa hợp lệ không thể vượt 1.
+
+def infer_xywh_coord_format(values: list[float]) -> str:
+    """Nhận diện hệ tọa độ của x/y/w/h.
+
+    - normalized: tất cả trong [0, 1] (sai số float nhỏ) — KHÔNG chia thêm.
+    - percent   : tất cả trong [0, 100] và có giá trị > 1 — chia 100.
+    - pixel     : còn lại — chia theo kích thước ảnh thật.
     """
-    values = [box.get("x", 0), box.get("y", 0), box.get("w", 0), box.get("h", 0)]
-    for point in box.get("segment") or []:
+    if not values:
+        return "normalized"
+    max_v = max(values)
+    min_v = min(values)
+    if max_v <= 1.01:
+        return "normalized"
+    if max_v <= 100.01 and min_v >= -0.01:
+        return "percent"
+    return "pixel"
+
+
+def infer_segment_coord_format(segment: list) -> str:
+    values: list[float] = []
+    for point in segment:
         if isinstance(point, (list, tuple)) and len(point) >= 2:
-            values.extend(point[:2])
-    return any(isinstance(v, (int, float)) and v > 1.01 for v in values)
+            for coord in point[:2]:
+                if isinstance(coord, (int, float)):
+                    values.append(float(coord))
+    return infer_xywh_coord_format(values)
+
+
+def needs_bbox_coord_conversion(box: dict) -> bool:
+    """True nếu x/y/w/h hoặc segment cần quy đổi về normalized 0..1."""
+    if infer_xywh_coord_format(_numeric_bbox_values(box)) != "normalized":
+        return True
+    segment = box.get("segment") or []
+    if segment and infer_segment_coord_format(segment) != "normalized":
+        return True
+    return False
+
+
+def looks_like_pixel_coords(box: dict) -> bool:
+    """Giữ tên cũ cho chỗ gọi — thực tế là 'cần quy đổi tọa độ'."""
+    return needs_bbox_coord_conversion(box)
 
 
 def get_image_pixel_size(path: Path) -> Optional[tuple[int, int]]:
@@ -390,21 +451,43 @@ def get_image_pixel_size(path: Path) -> Optional[tuple[int, int]]:
 
 
 def normalize_box_to_unit(box: dict, image_size: Optional[tuple[int, int]]) -> dict:
-    """Quy đổi 1 bbox đang ở dạng pixel tuyệt đối về tỷ lệ chuẩn hóa 0..1 theo
-    ĐÚNG kích thước ảnh thật (image_size), để khớp hệ tọa độ mà toàn app dùng."""
-    if not looks_like_pixel_coords(box):
-        return box
-    if not image_size or image_size[0] <= 0 or image_size[1] <= 0:
-        logger.warning("Bbox có tọa độ dạng pixel nhưng không xác định được kích thước ảnh thật: %s", box)
-        return box
-    img_w, img_h = image_size
+    """Quy đổi bbox về tỷ lệ chuẩn hóa 0..1 theo đúng hệ tọa độ nguồn."""
     converted = dict(box)
-    converted["x"] = box.get("x", 0) / img_w
-    converted["y"] = box.get("y", 0) / img_h
-    converted["w"] = box.get("w", 0) / img_w
-    converted["h"] = box.get("h", 0) / img_h
-    if box.get("segment"):
-        converted["segment"] = [[p[0] / img_w, p[1] / img_h] for p in box["segment"]]
+    xywh_fmt = infer_xywh_coord_format(_numeric_bbox_values(box))
+
+    if xywh_fmt == "percent":
+        converted["x"] = box.get("x", 0) / 100.0
+        converted["y"] = box.get("y", 0) / 100.0
+        converted["w"] = box.get("w", 0) / 100.0
+        converted["h"] = box.get("h", 0) / 100.0
+    elif xywh_fmt == "pixel":
+        if not image_size or image_size[0] <= 0 or image_size[1] <= 0:
+            logger.warning(
+                "Bbox có tọa độ dạng pixel nhưng không xác định được kích thước ảnh thật: %s",
+                box,
+            )
+            return box
+        img_w, img_h = image_size
+        converted["x"] = box.get("x", 0) / img_w
+        converted["y"] = box.get("y", 0) / img_h
+        converted["w"] = box.get("w", 0) / img_w
+        converted["h"] = box.get("h", 0) / img_h
+
+    segment = box.get("segment") or []
+    if segment:
+        seg_fmt = infer_segment_coord_format(segment)
+        if seg_fmt == "percent":
+            converted["segment"] = [[p[0] / 100.0, p[1] / 100.0] for p in segment]
+        elif seg_fmt == "pixel":
+            if not image_size or image_size[0] <= 0 or image_size[1] <= 0:
+                logger.warning(
+                    "Segment dạng pixel nhưng không xác định được kích thước ảnh thật: %s",
+                    box,
+                )
+            else:
+                img_w, img_h = image_size
+                converted["segment"] = [[p[0] / img_w, p[1] / img_h] for p in segment]
+
     return converted
 
 
@@ -598,6 +681,7 @@ def populate_jobs_from_images(
     image_names: list[str],
     all_annos: list,
     chunk_size: int,
+    use_symlink: bool = False,
 ):
     annos_by_filename = {item_filename(a): a for a in all_annos if item_filename(a)}
     if chunk_size <= 0:
@@ -628,7 +712,7 @@ def populate_jobs_from_images(
             if src.exists():
                 dest = job_images_dir / filename
                 if not dest.exists():
-                    shutil.copy2(src, dest)
+                    link_or_copy_file(src, dest, use_symlink=use_symlink)
 
         chunk_annos = []
         for filename in chunk:
@@ -774,6 +858,47 @@ def apply_admin_transition(job: Job, action: str, db: Session):
             job.assignee_username = target
     else:
         raise HTTPException(status_code=400, detail="Invalid transition")
+
+
+def user_can_access_task(user: User, task: Task, db: Session) -> bool:
+    if user.role == "admin":
+        return True
+    if task.creator_username == user.username:
+        return True
+    jobs = db.query(Job).filter(Job.task_id == task.id).all()
+    return any(user_can_access_job(user, job, db) for job in jobs)
+
+
+def collect_label_usages(task: Task, label_name: str, db: Session) -> list[LabelUsageOut]:
+    """Tìm ảnh/job đang dùng nhãn (so khớp class không phân biệt hoa/thường)."""
+    normalized = (label_name or "").strip().lower()
+    if not normalized:
+        return []
+    usages: list[LabelUsageOut] = []
+    seen: set[tuple[int, str]] = set()
+    task_dir = Path(DATA_ROOT) / "tasks" / str(task.id)
+    jobs = db.query(Job).filter(Job.task_id == task.id).all()
+    for job in jobs:
+        annos = load_annotations(task_dir / "jobs" / str(job.id) / "annos.json")
+        for item in annos:
+            filename = item_filename(item) or "?"
+            for box in item.get("bboxes", []):
+                box_class = (box.get("class") or "").strip()
+                if box_class.lower() != normalized:
+                    continue
+                key = (job.id, filename)
+                if key in seen:
+                    continue
+                seen.add(key)
+                usages.append(
+                    LabelUsageOut(
+                        filename=filename,
+                        job_id=job.id,
+                        task_id=task.id,
+                        task_name=task.name,
+                    )
+                )
+    return usages
 
 
 def resolve_label_name(db: Session, task_id: int, name: str) -> Optional[str]:
@@ -1155,7 +1280,7 @@ async def import_task(
         raise HTTPException(status_code=400, detail="No images found in imported dataset")
 
     all_annos = load_annotations(task_dir / "annos.json")
-    populate_jobs_from_images(db, task, task_dir, image_names, all_annos, chunk_size)
+    populate_jobs_from_images(db, task, task_dir, image_names, all_annos, chunk_size, use_symlink=use_symlink)
 
     logger.info(
         "Import: task=%d name=%s by=%s source_type=%s source_path=%s symlink=%s chunk_size=%d images=%d jobs=%d",
@@ -1259,16 +1384,33 @@ def list_jobs_for_task(task_id: int, user: User = Depends(get_current_user_dep),
     elif user.role == "reviewer":
         supervised = get_supervised_usernames(user, db)
         query = query.filter(Job.assignee_username.in_(supervised + [user.username]))
-    return [JobOut.model_validate(j) for j in query.all()]
+    jobs = query.order_by(Job.id).all()
+    changed = False
+    for job in jobs:
+        if maybe_clear_stale_lock(job, db):
+            changed = True
+    if changed:
+        db.commit()
+    return [JobOut.model_validate(j) for j in jobs]
 
 
 @app.get("/api/jobs", response_model=list[JobOut])
 def list_jobs(user: User = Depends(get_current_user_dep), db: Session = Depends(get_db)):
     if user.role == "admin":
-        jobs = db.query(Job).all()
+        jobs = db.query(Job).order_by(Job.id).all()
     else:
         filter_clause = get_scope_filter(user, db)
-        jobs = db.query(Job).filter(filter_clause).all() if filter_clause is not None else []
+        jobs = (
+            db.query(Job).filter(filter_clause).order_by(Job.id).all()
+            if filter_clause is not None
+            else []
+        )
+    changed = False
+    for job in jobs:
+        if maybe_clear_stale_lock(job, db):
+            changed = True
+    if changed:
+        db.commit()
     return [JobOut.model_validate(j) for j in jobs]
 
 
@@ -1294,6 +1436,8 @@ def get_job(job_id: int, user: User = Depends(get_current_user_dep), db: Session
         raise HTTPException(status_code=404, detail="Job not found")
     if not user_can_access_job(user, job, db):
         raise HTTPException(status_code=403, detail="Forbidden")
+    if maybe_clear_stale_lock(job, db):
+        db.commit()
     task = db.query(Task).filter(Task.id == job.task_id).first()
     images = get_job_image_files(task.id, job.id)
     # Auto-initialize annotations for images
@@ -1317,6 +1461,8 @@ def acquire_lock(job_id: int, user: User = Depends(get_current_user_dep), db: Se
         raise HTTPException(status_code=404, detail="Job not found")
     if not user_can_access_job(user, job, db):
         raise HTTPException(status_code=403, detail="Forbidden")
+
+    maybe_clear_stale_lock(job, db)
 
     # Ưu tiên giành lock: tài khoản đã TẠO Task này luôn giành được lock ngay,
     # kể cả khi người khác (kể cả Admin khác) đang giữ — không hỏi/xác nhận gì.
@@ -1391,6 +1537,7 @@ def save_annotations(job_id: int, payload: list[AnnotationItem], user: User = De
         job_dir / "annos.json",
         [item.model_dump(by_alias=True) for item in payload],
     )
+    job.action = "In Progress"
     job.last_update = datetime.utcnow()
     # Đang lưu tức là đang thực sự hoạt động trên Job — gia hạn lock theo lần
     # sửa cuối, tránh lock tự hết hạn (JOB_LOCK_TIMEOUT_MINUTES) ngay giữa lúc
@@ -1426,6 +1573,45 @@ def resolve_label(
     if canonical is None:
         raise HTTPException(status_code=400, detail="Class name is required")
     return LabelResolveResponse(name=canonical)
+
+
+@app.delete("/api/tasks/{task_id}/labels")
+def delete_label(
+    task_id: int,
+    name: str = Query(..., min_length=1),
+    user: User = Depends(get_current_user_dep),
+    db: Session = Depends(get_db),
+):
+    """Xóa nhãn khỏi Task nếu chưa có bbox nào dùng (quét mọi job trong task)."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not user_can_access_task(user, task, db):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    label_name = name.strip()
+    label = (
+        db.query(Label)
+        .filter(Label.task_id == task_id, func.lower(Label.name) == label_name.lower())
+        .first()
+    )
+    if label is None:
+        raise HTTPException(status_code=404, detail="Label not found")
+
+    usages = collect_label_usages(task, label.name, db)
+    if usages:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f'Nhãn "{label.name}" đang được dùng trong {len(usages)} ảnh',
+                "usages": [usage.model_dump() for usage in usages],
+            },
+        )
+
+    db.delete(label)
+    db.commit()
+    logger.info("Delete label: task=%d name=%s by=%s", task_id, label.name, user.username)
+    return {"ok": True, "name": label.name}
 
 
 @app.post("/api/jobs/{job_id}/transition")
@@ -1509,14 +1695,57 @@ def get_image(job_id: int, filename: str, user: User = Depends(get_current_user_
     return FileResponse(path)
 
 
+def filter_visible_boxes(annos: list) -> list:
+    """Chỉ giữ bbox có visible != false — dùng cho export visible."""
+    filtered = []
+    for item in annos:
+        item_copy = dict(item)
+        boxes = item.get("bboxes") or []
+        item_copy["bboxes"] = [b for b in boxes if b.get("visible") is not False]
+        filtered.append(item_copy)
+    return filtered
+
+
+def filter_invisible_boxes(annos: list) -> list:
+    """Chỉ giữ bbox có visible == false — dùng cho export invisible."""
+    filtered = []
+    for item in annos:
+        item_copy = dict(item)
+        boxes = item.get("bboxes") or []
+        item_copy["bboxes"] = [b for b in boxes if b.get("visible") is False]
+        filtered.append(item_copy)
+    return filtered
+
+
+def apply_box_export_filter(annos: list, visible_only: bool, invisible_only: bool) -> list:
+    if visible_only and invisible_only:
+        raise HTTPException(status_code=400, detail="Cannot use visible_only and invisible_only together")
+    if visible_only:
+        return filter_visible_boxes(annos)
+    if invisible_only:
+        return filter_invisible_boxes(annos)
+    return annos
+
+
 @app.get("/api/tasks/{task_id}/export")
-def export_task(task_id: int, include_images: bool = True, user: User = Depends(get_current_user_dep), db: Session = Depends(get_db)):
+def export_task(
+    task_id: int,
+    include_images: bool = True,
+    visible_only: bool = False,
+    invisible_only: bool = False,
+    user: User = Depends(get_current_user_dep),
+    db: Session = Depends(get_db),
+):
     require_role(user, "admin")
     task_dir = Path(DATA_ROOT) / "tasks" / str(task_id)
     if not task_dir.exists():
         raise HTTPException(status_code=404, detail="Task not found")
 
-    annos = get_task_annotations_from_jobs(db, task_id)
+    annos = apply_box_export_filter(
+        get_task_annotations_from_jobs(db, task_id),
+        visible_only,
+        invisible_only,
+    )
 
     bytes_io = io.BytesIO()
     with zipfile.ZipFile(bytes_io, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1526,7 +1755,14 @@ def export_task(task_id: int, include_images: bool = True, user: User = Depends(
                     zf.write(path, Path("images") / path.name)
         zf.writestr("annos.json", json.dumps(annos, indent=2))
     bytes_io.seek(0)
-    logger.info("Export task: task=%d by=%s include_images=%s", task_id, user.username, include_images)
+    logger.info(
+        "Export task: task=%d by=%s include_images=%s visible_only=%s invisible_only=%s",
+        task_id,
+        user.username,
+        include_images,
+        visible_only,
+        invisible_only,
+    )
     return StreamingResponse(bytes_io, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=task_{task_id}.zip"})
 
 
@@ -1535,6 +1771,8 @@ def export_jobs(
     task_id: int,
     job_ids: str,
     include_images: bool = True,
+    visible_only: bool = False,
+    invisible_only: bool = False,
     user: User = Depends(get_current_user_dep),
     db: Session = Depends(get_db),
 ):
@@ -1557,7 +1795,8 @@ def export_jobs(
 
     merged: list = []
     for job in sorted(jobs, key=lambda j: j.id):
-        merged.extend(get_job_annotations(task_id, job.id))
+        annos = get_job_annotations(task_id, job.id)
+        merged.extend(apply_box_export_filter(annos, visible_only, invisible_only))
 
     bytes_io = io.BytesIO()
     with zipfile.ZipFile(bytes_io, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1571,11 +1810,13 @@ def export_jobs(
         zf.writestr("annos.json", json.dumps(merged, indent=2))
     bytes_io.seek(0)
     logger.info(
-        "Export jobs: task=%d jobs=%s by=%s include_images=%s",
+        "Export jobs: task=%d jobs=%s by=%s include_images=%s visible_only=%s invisible_only=%s",
         task_id,
         id_list,
         user.username,
         include_images,
+        visible_only,
+        invisible_only,
     )
     return StreamingResponse(
         bytes_io,
@@ -1585,7 +1826,14 @@ def export_jobs(
 
 
 @app.get("/api/jobs/{job_id}/export")
-def export_job(job_id: int, include_images: bool = True, user: User = Depends(get_current_user_dep), db: Session = Depends(get_db)):
+def export_job(
+    job_id: int,
+    include_images: bool = True,
+    visible_only: bool = False,
+    invisible_only: bool = False,
+    user: User = Depends(get_current_user_dep),
+    db: Session = Depends(get_db),
+):
     # Chỉ Admin được export (job lẫn task) — Reviewer/Annotator không được phép
     # tải dữ liệu ra ngoài dưới bất kỳ hình thức nào.
     require_role(user, "admin")
@@ -1596,7 +1844,11 @@ def export_job(job_id: int, include_images: bool = True, user: User = Depends(ge
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="Job folder not found")
 
-    annos = get_job_annotations(job.task_id, job.id)
+    annos = apply_box_export_filter(
+        get_job_annotations(job.task_id, job.id),
+        visible_only,
+        invisible_only,
+    )
 
     bytes_io = io.BytesIO()
     with zipfile.ZipFile(bytes_io, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1606,5 +1858,12 @@ def export_job(job_id: int, include_images: bool = True, user: User = Depends(ge
                     zf.write(path, Path("images") / path.name)
         zf.writestr("annos.json", json.dumps(annos, indent=2))
     bytes_io.seek(0)
-    logger.info("Export job: job=%d by=%s include_images=%s", job_id, user.username, include_images)
+    logger.info(
+        "Export job: job=%d by=%s include_images=%s visible_only=%s invisible_only=%s",
+        job_id,
+        user.username,
+        include_images,
+        visible_only,
+        invisible_only,
+    )
     return StreamingResponse(bytes_io, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=job_{job_id}.zip"})
