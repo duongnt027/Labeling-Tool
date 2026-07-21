@@ -20,6 +20,33 @@ const applyTokenToUrl = (url, authToken) => {
 
 const draftStorageKey = (jobId) => `${DRAFT_STORAGE_PREFIX}${jobId}`;
 
+const footprintStorageKey = (username, jobId) => `annotation-footprint:${username}:${jobId}`;
+
+const loadJobFootprint = (username, jobId) => {
+  if (!username || !jobId) return null;
+  try {
+    const raw = localStorage.getItem(footprintStorageKey(username, jobId));
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (typeof data?.imageIndex === 'number') return data;
+  } catch (e) {
+    console.error('Footprint load failed:', e);
+  }
+  return null;
+};
+
+const saveJobFootprint = (username, jobId, imageIndex) => {
+  if (!username || !jobId) return;
+  try {
+    localStorage.setItem(
+      footprintStorageKey(username, jobId),
+      JSON.stringify({ imageIndex, savedAt: Date.now() }),
+    );
+  } catch (e) {
+    console.error('Footprint save failed:', e);
+  }
+};
+
 const annosSignature = (annos) => JSON.stringify(annos || []);
 
 // Class mặc định gán sẵn cho mọi Bbox/Segment mới tạo — người dùng có thể sửa lại sau.
@@ -178,6 +205,8 @@ function App() {
   const [activeTool, setActiveTool] = useState('pan');
   const [drawBoxClass, setDrawBoxClass] = useState(DEFAULT_BOX_CLASS);
   const [showBboxClassPicker, setShowBboxClassPicker] = useState(false);
+  const [showSegmentClassPicker, setShowSegmentClassPicker] = useState(false);
+  const [recentDrawClasses, setRecentDrawClasses] = useState([]);
   const [newDrawClassDraft, setNewDrawClassDraft] = useState('');
   const [showBoxClassPicker, setShowBoxClassPicker] = useState(false);
   const [boxClassFilterDraft, setBoxClassFilterDraft] = useState('');
@@ -238,6 +267,7 @@ function App() {
   const imageContainerRef = useRef(null);
   const imageRef = useRef(null);
   const boxListRef = useRef(null);
+  const imageListRef = useRef(null);
   const captionRef = useRef(null);
   const boxCaptionRef = useRef(null);
   const boxOcrRef = useRef(null);
@@ -472,7 +502,9 @@ function App() {
   useEffect(() => {
     if (!token || !selectedJobId) return;
     setDrawBoxClass(DEFAULT_BOX_CLASS);
+    setRecentDrawClasses([]);
     setShowBboxClassPicker(false);
+    setShowSegmentClassPicker(false);
     setShowBoxClassPicker(false);
     setNewDrawClassDraft('');
     setBoxClassFilterDraft('');
@@ -531,7 +563,20 @@ function App() {
         });
         seedTaskClassColors(detail.task?.id, classNames);
         setAnnotations(loadedAnnotations);
-        setCurrentIndex(0);
+        let startIndex = 0;
+        const footprint = user?.username ? loadJobFootprint(user.username, jobIdToOpen) : null;
+        if (
+          footprint
+          && footprint.imageIndex > 0
+          && footprint.imageIndex < loadedAnnotations.length
+        ) {
+          const resumeName = filenameFromPath(loadedAnnotations[footprint.imageIndex]?.path) || `#${footprint.imageIndex + 1}`;
+          const resume = window.confirm(
+            `Tiếp tục từ ảnh ${footprint.imageIndex + 1}/${loadedAnnotations.length} (${resumeName})?\n\nOK = tiếp tục\nCancel = bắt đầu lại từ đầu`,
+          );
+          startIndex = resume ? footprint.imageIndex : 0;
+        }
+        setCurrentIndex(startIndex);
         setSelectedBoxId(null);
         setActiveTool('pan');
         setSegmentDraft([]);
@@ -594,6 +639,11 @@ function App() {
       taskLabels.map((label) => label.name),
     );
   }, [jobDetail?.task?.id, taskLabels]);
+
+  useEffect(() => {
+    if (!selectedJobId || !user?.username || annotations.length === 0) return;
+    saveJobFootprint(user.username, selectedJobId, currentIndex);
+  }, [currentIndex, selectedJobId, user?.username, annotations.length]);
 
   useEffect(() => {
     if (currentImage) {
@@ -1327,6 +1377,46 @@ function App() {
     return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b));
   }, [taskLabels, drawBoxClass]);
 
+  const orderedTaskLabels = useMemo(() => {
+    const byName = new Map(taskLabels.map((l) => [l.name, l]));
+    const ordered = [];
+    recentDrawClasses.forEach((name) => {
+      if (byName.has(name)) {
+        ordered.push(byName.get(name));
+        byName.delete(name);
+      }
+    });
+    [...byName.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .forEach((label) => ordered.push(label));
+    return ordered;
+  }, [taskLabels, recentDrawClasses]);
+
+  const bumpRecentDrawClass = (name) => {
+    if (!name) return;
+    setRecentDrawClasses((prev) => [name, ...prev.filter((n) => n !== name)]);
+  };
+
+  const copyImageFilename = async () => {
+    if (!currentImage) return;
+    const name = filenameFromPath(currentImage.path);
+    try {
+      await navigator.clipboard.writeText(name);
+      showToast(`Đã copy: ${name}`);
+    } catch (err) {
+      showToast('Không copy được tên file');
+      console.error(err);
+    }
+  };
+
+  const goToImage = (index) => {
+    if (index < 0 || index >= annotations.length) return;
+    flushPendingSave();
+    setCurrentIndex(index);
+    setSelectedBoxId(null);
+    setSegmentDraft([]);
+  };
+
   const filteredDrawClassOptions = useMemo(
     () => filterClassNames(drawClassOptions, newDrawClassDraft),
     [drawClassOptions, newDrawClassDraft],
@@ -1404,7 +1494,10 @@ function App() {
       if (!res.ok) throw new Error(parseErrorDetail(data));
 
       setTaskLabels((prev) => prev.filter((l) => l.name !== labelName));
-      if (drawBoxClass === labelName) setDrawBoxClass(DEFAULT_BOX_CLASS);
+      if (drawBoxClass === labelName) {
+        setDrawBoxClass(DEFAULT_BOX_CLASS);
+        setRecentDrawClasses((prev) => prev.filter((n) => n !== labelName));
+      }
       if (boxClassDraft === labelName) {
         setBoxClassDraft(DEFAULT_BOX_CLASS);
         setBoxClassFilterDraft(DEFAULT_BOX_CLASS);
@@ -1516,7 +1609,23 @@ function App() {
     event.preventDefault();
     if (!canEdit) return;
     setShowBoxClassPicker(false);
+    setShowSegmentClassPicker(false);
     setShowBboxClassPicker((open) => {
+      const next = !open;
+      if (next) {
+        setNewDrawClassDraft('');
+        setTimeout(() => drawClassPickerInputRef.current?.focus(), 30);
+      }
+      return next;
+    });
+  };
+
+  const handleSegmentToolContextMenu = (event) => {
+    event.preventDefault();
+    if (!canEdit) return;
+    setShowBoxClassPicker(false);
+    setShowBboxClassPicker(false);
+    setShowSegmentClassPicker((open) => {
       const next = !open;
       if (next) {
         setNewDrawClassDraft('');
@@ -1528,18 +1637,22 @@ function App() {
 
   const selectDrawBoxClass = (name) => {
     setDrawBoxClass(name);
+    bumpRecentDrawClass(name);
     setShowBboxClassPicker(false);
+    setShowSegmentClassPicker(false);
     setNewDrawClassDraft('');
     showToast(`Class vẽ mặc định: ${name}`);
+  };
+
+  const handleClassChipSelect = (name) => {
+    if (!canEdit) return;
+    selectDrawBoxClass(name);
   };
 
   const createDrawBoxClass = async () => {
     const canonical = await resolveLabelName(newDrawClassDraft);
     if (!canonical) return;
-    setDrawBoxClass(canonical);
-    setShowBboxClassPicker(false);
-    setNewDrawClassDraft('');
-    showToast(`Class vẽ mặc định: ${canonical}`);
+    selectDrawBoxClass(canonical);
   };
 
   const openBoxClassPicker = () => {
@@ -1548,6 +1661,7 @@ function App() {
       return;
     }
     setShowBboxClassPicker(false);
+    setShowSegmentClassPicker(false);
     setContextMenu(null);
     setBoxClassFilterDraft(boxClassDraft || '');
     setShowBoxClassPicker(true);
@@ -1584,6 +1698,16 @@ function App() {
     window.addEventListener('mousedown', closePicker);
     return () => window.removeEventListener('mousedown', closePicker);
   }, [showBboxClassPicker]);
+
+  useEffect(() => {
+    if (!showSegmentClassPicker) return undefined;
+    const closePicker = (event) => {
+      if (event.target.closest('.bbox-class-popover') || event.target.closest('.segment-tool-anchor')) return;
+      setShowSegmentClassPicker(false);
+    };
+    window.addEventListener('mousedown', closePicker);
+    return () => window.removeEventListener('mousedown', closePicker);
+  }, [showSegmentClassPicker]);
 
   useEffect(() => {
     if (!showBoxClassPicker) return undefined;
@@ -1633,17 +1757,11 @@ function App() {
   };
 
   const handlePrevImage = () => {
-    flushPendingSave();
-    setCurrentIndex((prev) => Math.max(prev - 1, 0));
-    setSelectedBoxId(null);
-    setSegmentDraft([]);
+    goToImage(currentIndex - 1);
   };
 
   const handleNextImage = () => {
-    flushPendingSave();
-    setCurrentIndex((prev) => Math.min(prev + 1, annotations.length - 1));
-    setSelectedBoxId(null);
-    setSegmentDraft([]);
+    goToImage(currentIndex + 1);
   };
 
   const handleUndo = () => {
@@ -1749,7 +1867,7 @@ function App() {
       h: Math.max(minBoxNorm(getImageLayoutRect()), maxY - minY),
       caption: '',
       ocr: '',
-      class: DEFAULT_BOX_CLASS,
+      class: drawBoxClass,
       segment: segmentDraft.map((p) => [p.x, p.y]),
     };
     const next = annotations.map((item) =>
@@ -1758,7 +1876,8 @@ function App() {
     setSelectedBoxId(newBox.id);
     setSegmentDraft([]);
     commitChange(next, 'Segment created');
-    applyDefaultClassToBox(newBox.id, DEFAULT_BOX_CLASS);
+    applyDefaultClassToBox(newBox.id, drawBoxClass);
+    setActiveTool('pan');
   };
 
   // Keyboard Shortcuts handler
@@ -1893,6 +2012,11 @@ function App() {
             setNewDrawClassDraft('');
             break;
           }
+          if (showSegmentClassPicker) {
+            setShowSegmentClassPicker(false);
+            setNewDrawClassDraft('');
+            break;
+          }
           if (segmentDraft.length > 0) {
             setSegmentDraft([]);
           } else {
@@ -1907,7 +2031,7 @@ function App() {
 
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [annotations, currentImage, history, redoHistory, selectedBoxId, activeTool, segmentDraft, canEdit, jobLock, showBoxClassPicker, showBboxClassPicker]);
+  }, [annotations, currentImage, history, redoHistory, selectedBoxId, activeTool, segmentDraft, canEdit, jobLock, showBoxClassPicker, showBboxClassPicker, showSegmentClassPicker]);
 
   // Theo dõi kích thước thật của .canvas-stage (đổi khi resize cửa sổ, thu/mở
   // sidebar, v.v.) để tính lại kích thước hiển thị ảnh mỗi khi khung chứa đổi.
@@ -1940,6 +2064,13 @@ function App() {
       setImageReady(true);
     }
   }, [currentImage?.path]);
+
+  // Cuộn danh sách ảnh tới thumb đang chọn khi đổi ảnh (phím tắt hoặc slider).
+  useEffect(() => {
+    if (!imageListRef.current) return;
+    const el = imageListRef.current.querySelector(`[data-image-index="${currentIndex}"]`);
+    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [currentIndex]);
 
   // Cuộn danh sách box bên phải tới item đang chọn (từ canvas hoặc từ list).
   useEffect(() => {
@@ -2286,6 +2417,7 @@ function App() {
           setSelectedBoxId(newBox.id);
           commitChange(next, 'Bbox created');
           applyDefaultClassToBox(newBox.id, drawBoxClass);
+          setActiveTool('pan');
         }
         setDrawState(null);
         setTempBox(null);
@@ -3065,9 +3197,14 @@ function App() {
           {currentImage && (
             <>
               <span className="topbar-sep">/</span>
-              <span className="topbar-sub topbar-image-name" title={filenameFromPath(currentImage.path)}>
+              <button
+                type="button"
+                className="topbar-sub topbar-image-name topbar-image-name-btn"
+                title={`${filenameFromPath(currentImage.path)} — bấm để copy`}
+                onClick={copyImageFilename}
+              >
                 {filenameFromPath(currentImage.path)}
-              </span>
+              </button>
             </>
           )}
           {jobDetail?.job?.is_locked && (
@@ -3108,21 +3245,36 @@ function App() {
           </div>
         </header>
 
+        {annotations.length > 0 && (
+          <div className="image-progress-bar">
+            <span className="image-progress-label">
+              Ảnh {currentIndex + 1}/{annotations.length}
+              {' '}({Math.round(((currentIndex + 1) / annotations.length) * 100)}%)
+            </span>
+            <input
+              type="range"
+              className="image-progress-slider"
+              min={0}
+              max={Math.max(0, annotations.length - 1)}
+              value={currentIndex}
+              disabled={annotations.length <= 1}
+              onChange={(e) => goToImage(Number(e.target.value))}
+              aria-label="Chuyển ảnh"
+            />
+          </div>
+        )}
+
         {/* Content Body */}
         <div className="workspace-body">
           {/* Thumbnail/Image Selector */}
-          <div className="image-list">
+          <div className="image-list" ref={imageListRef}>
             <div className="image-list-header">Images ({annotations.length})</div>
             {annotations.map((image, index) => (
               <button
                 key={image.id}
+                data-image-index={index}
                 className={`img-thumb-btn ${index === currentIndex ? 'active' : ''}`}
-                onClick={() => {
-                  flushPendingSave();
-                  setCurrentIndex(index);
-                  setSelectedBoxId(null);
-                  setSegmentDraft([]);
-                }}
+                onClick={() => goToImage(index)}
               >
                 <span className="img-idx">{index + 1}</span>
                 <span style={{ textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
@@ -3414,19 +3566,30 @@ function App() {
                   {taskLabels.length === 0 && (
                     <span className="prop-value" style={{ opacity: 0.6 }}>Chưa có class nào</span>
                   )}
-                  {taskLabels.map((l) => (
+                  {orderedTaskLabels.map((l) => (
                     <span
                       key={l.name}
-                      className="class-chip"
+                      className={`class-chip${drawBoxClass === l.name ? ' class-chip--active' : ''}`}
                       style={{ '--chip-color': classColor(l.name) }}
                     >
-                      <span className="class-chip-name">{l.name}</span>
+                      <button
+                        type="button"
+                        className="class-chip-select"
+                        title={canEdit ? `Đặt class vẽ mặc định: ${l.name}` : l.name}
+                        disabled={!canEdit}
+                        onClick={() => handleClassChipSelect(l.name)}
+                      >
+                        <span className="class-chip-name">{l.name}</span>
+                      </button>
                       {canEdit && (
                         <button
                           type="button"
                           className="class-chip-delete"
                           title={`Xóa nhãn ${l.name}`}
-                          onClick={() => deleteTaskLabel(l.name)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteTaskLabel(l.name);
+                          }}
                         >
                           ×
                         </button>
@@ -3489,15 +3652,31 @@ function App() {
                 inputRef: drawClassPickerInputRef,
               })}
             </div>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'segment' ? 'active' : ''}`}
-              title={canEdit ? 'Segment (S), Enter để đóng' : 'Chế độ chỉ xem'}
-              disabled={!canEdit}
-              onClick={() => { setActiveTool('segment'); setSegmentDraft([]); }}
-            >
-              <ToolIconSegment /><span>Segment</span>
-            </button>
+            <div className="segment-tool-anchor">
+              <button
+                type="button"
+                className={`tool-btn ${activeTool === 'segment' ? 'active' : ''}`}
+                title={canEdit ? `Segment (S), Enter để đóng — class: ${drawBoxClass}. Chuột phải để đổi class` : 'Chế độ chỉ xem'}
+                disabled={!canEdit}
+                onClick={() => { setActiveTool('segment'); setSegmentDraft([]); }}
+                onContextMenu={handleSegmentToolContextMenu}
+              >
+                <ToolIconSegment /><span>Segment</span>
+                {drawBoxClass !== DEFAULT_BOX_CLASS && (
+                  <span className="tool-btn-class-tag">{drawBoxClass}</span>
+                )}
+              </button>
+              {showSegmentClassPicker && renderClassPickerPopover({
+                title: 'Class khi vẽ segment',
+                options: filteredDrawClassOptions,
+                activeName: drawBoxClass,
+                draft: newDrawClassDraft,
+                onDraftChange: setNewDrawClassDraft,
+                onSelect: selectDrawBoxClass,
+                onCreate: createDrawBoxClass,
+                inputRef: drawClassPickerInputRef,
+              })}
+            </div>
             <button
               type="button"
               className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
