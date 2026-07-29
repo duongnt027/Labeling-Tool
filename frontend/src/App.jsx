@@ -62,6 +62,14 @@ const ToolIconBbox = () => (
     <rect x="4" y="6" width="16" height="12" rx="1" />
   </svg>
 );
+const ToolIconBoxTrack = () => (
+  <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <rect x="3" y="8" width="9" height="8" rx="1" />
+    <rect x="12" y="8" width="9" height="8" rx="1" strokeDasharray="3 2" />
+    <path d="M10.5 12h3" strokeLinecap="round" />
+    <path d="M12.8 11.2l1.2 0.8-1.2 0.8" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 const ToolIconSegment = () => (
   <svg className="tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
     <polygon points="12,4 20,20 4,20" />
@@ -154,6 +162,35 @@ const minBoxNorm = (rect) => {
   return Math.min(0.01, MIN_BOX_SCREEN_PX / w);
 };
 
+const cloneBoxSnapshot = (box) => ({
+  ...box,
+  segment: box.segment?.length ? box.segment.map(([x, y]) => [x, y]) : [],
+});
+
+const boxExistsOnLaterFrame = (annos, boxId, frameIndex) => {
+  if (frameIndex + 1 >= annos.length) return false;
+  return (annos[frameIndex + 1]?.bboxes || []).some((b) => b.id === boxId);
+};
+
+const addBoxTrackFromFrame = (annos, templateBox, startFrameIndex) =>
+  annos.map((item, idx) => {
+    if (idx < startFrameIndex) return item;
+    if ((item.bboxes || []).some((b) => b.id === templateBox.id)) return item;
+    return {
+      ...item,
+      bboxes: [...(item.bboxes || []), cloneBoxSnapshot(templateBox)],
+    };
+  });
+
+const removeBoxFromFrameOnward = (annos, boxId, frameIndex) =>
+  annos.map((item, idx) => {
+    if (idx < frameIndex) return item;
+    return {
+      ...item,
+      bboxes: (item.bboxes || []).filter((b) => b.id !== boxId),
+    };
+  });
+
 const filterClassNames = (names, query) => {
   const q = (query || '').trim().toLowerCase();
   if (!q) return names;
@@ -201,7 +238,7 @@ function App() {
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-  // Annotation tools: 'bbox' | 'segment' | 'pan'
+  // Annotation tools: 'bbox' | 'box-track' | 'segment' | 'pan'
   const [activeTool, setActiveTool] = useState('pan');
   const [drawBoxClass, setDrawBoxClass] = useState(DEFAULT_BOX_CLASS);
   const [showBboxClassPicker, setShowBboxClassPicker] = useState(false);
@@ -1282,13 +1319,16 @@ function App() {
       return;
     }
     if (selectedBoxId) {
-      const next = annotations.map((item) => {
-        if (item.id !== currentImage.id) return item;
-        return {
-          ...item,
-          bboxes: (item.bboxes || []).filter((box) => box.id !== selectedBoxId),
-        };
-      });
+      const frameIndex = currentIndex;
+      const next = boxExistsOnLaterFrame(annotations, selectedBoxId, frameIndex)
+        ? removeBoxFromFrameOnward(annotations, selectedBoxId, frameIndex)
+        : annotations.map((item) => {
+          if (item.id !== currentImage.id) return item;
+          return {
+            ...item,
+            bboxes: (item.bboxes || []).filter((box) => box.id !== selectedBoxId),
+          };
+        });
       setSelectedBoxId(null);
       commitChange(next, 'Bbox deleted');
     } else if (document.activeElement === captionRef.current) {
@@ -1692,7 +1732,7 @@ function App() {
   useEffect(() => {
     if (!showBboxClassPicker) return undefined;
     const closePicker = (event) => {
-      if (event.target.closest('.bbox-class-popover') || event.target.closest('.bbox-tool-anchor')) return;
+      if (event.target.closest('.bbox-class-popover') || event.target.closest('.bbox-tool-anchor') || event.target.closest('.box-track-tool-anchor')) return;
       setShowBboxClassPicker(false);
     };
     window.addEventListener('mousedown', closePicker);
@@ -1951,6 +1991,16 @@ function App() {
           setSegmentDraft([]);
           showToast('Tool: Bbox — kéo thả trên ảnh để vẽ');
           break;
+        case 't':
+          event.preventDefault();
+          if (!canEdit) {
+            showToast('Chế độ chỉ xem: không thể vẽ Box Track');
+            break;
+          }
+          setActiveTool('box-track');
+          setSegmentDraft([]);
+          showToast('Tool: Box Track — box sẽ copy từ ảnh này đến cuối');
+          break;
         case 'h':
           event.preventDefault();
           setActiveTool('pan');
@@ -2083,7 +2133,7 @@ function App() {
     if (activeTool !== 'segment') setSegmentCursor(null);
   }, [activeTool]);
 
-  const isDrawTool = activeTool === 'bbox' || activeTool === 'segment';
+  const isDrawTool = activeTool === 'bbox' || activeTool === 'box-track' || activeTool === 'segment';
 
   // Tính kích thước RENDER thật sự của ảnh: scale theo tỉ lệ NHỎ NHẤT giữa 2
   // trục (giữ đúng aspect ratio, không phóng to quá kích thước gốc — giống hệt
@@ -2261,7 +2311,7 @@ function App() {
       return;
     }
 
-    if (activeTool !== 'bbox' || dragState) return;
+    if (activeTool !== 'bbox' && activeTool !== 'box-track' || dragState) return;
 
     e.preventDefault();
 
@@ -2275,6 +2325,8 @@ function App() {
       startXNorm,
       startYNorm,
       rect: layoutRect,
+      tool: activeTool,
+      startFrameIndex: currentIndex,
     });
   };
 
@@ -2411,12 +2463,20 @@ function App() {
             class: drawBoxClass,
             segment: [],
           };
-          const next = annotations.map((item) =>
-            item.id === currentImage.id ? { ...item, bboxes: [...(item.bboxes || []), newBox] } : item
-          );
+          const isTrack = drawState.tool === 'box-track';
+          const next = isTrack
+            ? addBoxTrackFromFrame(annotations, newBox, drawState.startFrameIndex ?? currentIndex)
+            : annotations.map((item) =>
+              item.id === currentImage.id ? { ...item, bboxes: [...(item.bboxes || []), newBox] } : item
+            );
           setSelectedBoxId(newBox.id);
-          commitChange(next, 'Bbox created');
+          commitChange(next, isTrack ? 'Box Track created' : 'Bbox created');
           applyDefaultClassToBox(newBox.id, drawBoxClass);
+          if (isTrack) {
+            const from = (drawState.startFrameIndex ?? currentIndex) + 1;
+            const to = annotations.length;
+            showToast(`Box Track: ảnh ${from}–${to}`);
+          }
           setActiveTool('pan');
         }
         setDrawState(null);
@@ -2431,7 +2491,7 @@ function App() {
       };
     }
     return undefined;
-  }, [dragState, drawState, tempBox, annotations]);
+  }, [dragState, drawState, tempBox, annotations, currentImage, currentIndex, drawBoxClass]);
 
   const shellClass = `app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`;
   const sidebarClass = `sidebar${sidebarCollapsed ? ' collapsed' : ''}`;
@@ -3296,7 +3356,7 @@ function App() {
                   onContextMenu={handleStageContextMenu}
                   onDoubleClick={handleImageContainerDoubleClick}
                   style={{
-                    cursor: drawState || activeTool === 'bbox'
+                    cursor: drawState || activeTool === 'bbox' || activeTool === 'box-track'
                       ? 'crosshair'
                       : activeTool === 'segment'
                       ? 'copy'
@@ -3641,8 +3701,34 @@ function App() {
                   <span className="tool-btn-class-tag">{drawBoxClass}</span>
                 )}
               </button>
-              {showBboxClassPicker && renderClassPickerPopover({
+              {showBboxClassPicker && activeTool === 'bbox' && renderClassPickerPopover({
                 title: 'Class khi vẽ box',
+                options: filteredDrawClassOptions,
+                activeName: drawBoxClass,
+                draft: newDrawClassDraft,
+                onDraftChange: setNewDrawClassDraft,
+                onSelect: selectDrawBoxClass,
+                onCreate: createDrawBoxClass,
+                inputRef: drawClassPickerInputRef,
+              })}
+            </div>
+            <div className="box-track-tool-anchor">
+              <button
+                type="button"
+                className={`tool-btn ${activeTool === 'box-track' ? 'active' : ''}`}
+                title={canEdit ? `Box Track (T) — class: ${drawBoxClass}. Kéo vẽ box copy đến cuối job` : 'Chế độ chỉ xem'}
+                disabled={!canEdit}
+                onClick={() => { setActiveTool('box-track'); setSegmentDraft([]); }}
+                onContextMenu={handleBboxToolContextMenu}
+              >
+                <ToolIconBoxTrack />
+                <span>Track</span>
+                {drawBoxClass !== DEFAULT_BOX_CLASS && (
+                  <span className="tool-btn-class-tag">{drawBoxClass}</span>
+                )}
+              </button>
+              {showBboxClassPicker && activeTool === 'box-track' && renderClassPickerPopover({
+                title: 'Class khi vẽ Box Track',
                 options: filteredDrawClassOptions,
                 activeName: drawBoxClass,
                 draft: newDrawClassDraft,

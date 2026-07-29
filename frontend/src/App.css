@@ -411,6 +411,7 @@ button, input, textarea, select { font: inherit; }
   flex-shrink: 0; align-self: center;
 }
 .bbox-tool-anchor,
+.box-track-tool-anchor,
 .segment-tool-anchor {
   position: relative;
 }
