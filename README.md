@@ -11,6 +11,8 @@ docker compose up -d
 - Frontend: http://localhost:5173
 - Backend: http://localhost:8000/health
 
+**Backup & khôi phục dữ liệu, chạy không Docker:** xem [HUONG_DAN_CHAY_VA_BACKUP.md](HUONG_DAN_CHAY_VA_BACKUP.md).
+
 ## Public URL qua Cloudflare Tunnel (miễn phí)
 
 Muốn cho người khác truy cập app từ internet (không chỉ localhost), dùng

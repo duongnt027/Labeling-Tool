@@ -1,6 +1,8 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const devProxyTarget = process.env.VITE_DEV_PROXY_TARGET || 'http://127.0.0.1:8000';
+
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -11,11 +13,11 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://backend:8000',
+        target: devProxyTarget,
         changeOrigin: true,
       },
       '/auth': {
-        target: 'http://backend:8000',
+        target: devProxyTarget,
         changeOrigin: true,
       },
     },

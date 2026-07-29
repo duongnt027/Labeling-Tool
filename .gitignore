@@ -6,3 +6,5 @@ __pycache__/
 *.env
 data/
 mydataset/
+backup_data/*
+!backup_data/README.md
